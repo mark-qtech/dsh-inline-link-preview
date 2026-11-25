@@ -1,0 +1,9 @@
+# 向 awesome-dsh-plugin 仓库投稿时的目标文件：data/plugins/mark-qtech__dsh-inline-link-preview.yml
+url: https://github.com/mark-qtech/dsh-inline-link-preview
+name: mark-qtech/dsh-inline-link-preview
+category: ui
+description:
+  en: 'Shows a document icon and page title in place of a pasted URL in the DeepSeek Harness composer, keeping the URL for copy and send.'
+  zh: '在 DeepSeek Harness 聊天输入框粘贴单条链接，原位显示图标和标题，复制和发送时保留网址。'
+# 可选：仅在已上传、可公开下载此 GitHub Release 附件后启用。
+# tarball: https://github.com/mark-qtech/dsh-inline-link-preview/releases/download/v0.5.0-beta.1/dsh-inline-link-preview-0.5.0-beta.1.tgz

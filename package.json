@@ -1,0 +1,67 @@
+{
+  "name": "dsh-inline-link-preview",
+  "version": "0.5.0-beta.1",
+  "description": "Preview a pasted link as an inline title in the DeepSeek Harness composer. Supports Feishu/Lark, GitHub, WeChat articles and public webpages; copy or send the URL.",
+  "license": "MIT",
+  "author": "dsh-inline-link-preview contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mark-qtech/dsh-inline-link-preview.git"
+  },
+  "homepage": "https://github.com/mark-qtech/dsh-inline-link-preview#readme",
+  "bugs": {
+    "url": "https://github.com/mark-qtech/dsh-inline-link-preview/issues"
+  },
+  "keywords": ["deepseek-harness", "dsh-plugin", "link-preview", "composer", "feishu", "lark", "github", "wechat"],
+  "type": "module",
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.5 <0.2.3-0"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public",
+    "tag": "beta"
+  },
+  "scripts": {
+    "build": "node build-client.js",
+    "test": "node build-client.js --check && node --test"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "link-policy.js",
+    "title.js",
+    "public-fetch.js",
+    "composer.js",
+    "build-client.js",
+    "client.js",
+    "test/*.test.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-input-trigger",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

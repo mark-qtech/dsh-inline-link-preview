@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import vm from 'node:vm'
+
+// Load the actual Client entry, but never render an editor, touch the clipboard or send a message.
+let plugin, source
+const loader = { load(module) { plugin = module.factory(() => ({})) } }
+vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
+  window: { __ModuleLoader__: loader }, URL, AbortController, AbortSignal,
+})
+plugin.apply({
+  get: name => name === 'inputTriggers' ? { registerSource(value) { source = value } } : {},
+  effect: fn => fn(), locale: { register() {}, bind: () => key => key }, slots: { inject() {} },
+})
+const token = 'ExampleToken00001'
+const doc = `https://team.feishu.cn/docx/${token}`
+const wiki = `https://team.feishu.cn/wiki/${token}`
+const signal = () => new AbortController().signal
+
+// A test double for the published InputActions contract. Offsets are UTF-16 units in the
+// detect projection, in which each earlier chip/quote occupies exactly one unit, not its URL.
+function actionsFor(text, start, end = start) {
+  const s = { text, start, end, draftRev: 1, current: true, requests: [], notices: 0, chips: [] }
+  const api = {
+    current: () => s.current,
+    actions: {
+      captureInsertion: () => ({ start: s.start, end: s.end, draftRev: s.draftRev }),
+      insertText(value, at) {
+        if (at.draftRev !== s.draftRev) return false
+        s.text = s.text.slice(0, at.start) + value + s.text.slice(at.end)
+        s.start = s.end = at.start + value.length
+        s.draftRev++
+        return true
+      },
+    },
+    async readTitle(lookup) { s.requests.push(lookup); return '文档标题' },
+    unavailable() { s.notices++ },
+    session: {
+      bail(scope, eventName, { span, reference }) {
+        assert.equal(scope, this, 'explicit Cordis origin required to avoid affecting another retained session')
+        assert.equal(eventName, 'slash/input-insert-reference')
+        if (span.draftRev !== s.draftRev) return false
+        assert.equal(s.text.slice(span.start, span.end), reference.clipboardText)
+        s.chips.push({ span, reference })
+        const next = s.text.slice(span.end), inserted = next[0] === ' ' ? '\ufffc' : '\ufffc '
+        s.text = s.text.slice(0, span.start) + inserted + next
+        s.start = s.end = span.start + inserted.length
+        s.draftRev++
+        return true
+      },
+    },
+  }
+  return { s, api }
+}
+
+for (const kind of ['docx', 'wiki']) {
+  for (const host of ['feishu.cn', 'tenant.larksuite.com', 'a.b.larkoffice.com']) {
+    test(`one ${kind} link on ${host}: render only the title, keep original path for copy/serialize`, async () => {
+      const clean = `https://${host}/${kind}/${token}`
+      const url = `${clean}?from=copy&disposable_login_token=not-a-credential#section`
+      const { api, s } = actionsFor('', 0)
+      const pending = plugin.pasteLink(url, api, signal())
+      // Even sending before +inspect finishes must not send a disposable login token.
+      assert.equal(s.text, `${clean}?from=copy#section`)
+      assert.equal(await pending, true)
+      assert.deepEqual(s.requests, [clean])
+      assert.equal(s.chips.length, 1)
+      const { reference } = s.chips[0]
+      assert.equal(reference.source, source.name)
+      assert.equal(reference.appearance, 'file')
+      assert.equal(reference.label, '文档标题')
+      assert.equal(reference.clipboardText, `${clean}?from=copy#section`)
+      assert.equal(source.codec.clipboardText(reference.ref), reference.clipboardText)
+      assert.equal(await source.codec.serialize(reference.ref, signal()), reference.clipboardText)
+    })
+  }
+}
+
+for (const [kind, ref, expectedLookup] of [
+  ['github', 'https://github.com/octocat/Hello-World/issues/1#issuecomment-1', 'https://github.com/octocat/Hello-World/issues/1'],
+  ['wechat', 'https://mp.weixin.qq.com/s/ArticleSlug#rd', 'https://mp.weixin.qq.com/s/ArticleSlug'],
+  ['web', 'https://example.org/articles?q=word#section', 'https://example.org/articles?q=word'],
+  ['web', 'http://www.example.com/', 'http://www.example.com/'],
+  ['web', `https://feishu.cn.example.com/wiki/${token}`, `https://feishu.cn.example.com/wiki/${token}`],
+]) {
+  test(`${kind}: native icon + title in the pasted range, copy/send the original link`, async () => {
+    const { api, s } = actionsFor('参考  谢谢', 3)
+    assert.equal(plugin.parseLink(ref).kind, kind)
+    const result = plugin.pasteLink(ref, api, signal())
+    assert.equal(s.text, `参考 ${ref} 谢谢`)
+    assert.equal(await result, true)
+    assert.deepEqual(s.requests, [expectedLookup])
+    assert.equal(s.text, '参考 \ufffc 谢谢')
+    const { reference } = s.chips[0]
+    assert.equal(reference.appearance, 'file')
+    assert.equal(reference.label, '文档标题')
+    assert.equal(source.codec.clipboardText(reference.ref), ref)
+    assert.equal(await source.codec.serialize(reference.ref, signal()), ref)
+  })
+}
+
+test('WeChat long article: signed/tracking parameters never go into the metadata request; retain article identity', () => {
+  const base = 'https://mp.weixin.qq.com/s?__biz=abc%3D&mid=10&idx=1&sn=test'
+  const url = base + '&scene=1&pass_ticket=fixture&exportkey=fixture#wechat_redirect'
+  const result = plugin.parseLink(url)
+  assert.equal(result.kind, 'wechat')
+  assert.equal(result.lookup, base)
+  assert.equal(result.ref, base + '&scene=1#wechat_redirect')
+})
+
+test('private, sensitive, non-article and non-web addresses use normal paste without lookup', () => {
+  for (const url of ['http://127.0.0.1/a', 'https://team.local/a', 'https://localhost/', 'https://host/',
+    'http://[::1]/', 'ftp://example.org/file', 'https://example.org:8080/', 'https://u:p@example.org/',
+    'https://example.org/page?access_token=test', 'https://example.org/page?X-Amz-Signature=test',
+    'https://example.org/page#access_token=test', 'https://example.org/oauth/authorize',
+    'https://mp.weixin.qq.com/cgi-bin/login', 'https://mp.weixin.qq.com/s?scene=1']) {
+    const { api, s } = actionsFor('原文', 0)
+    assert.equal(plugin.pasteLink(url, api, signal()), null, url)
+    assert.equal(s.text, '原文'); assert.equal(s.requests.length, 0)
+  }
+})
+
+test('public failure/challenge preserves a working copyable URL and uses public-page feedback', async () => {
+  const { api, s } = actionsFor('看 ', 2)
+  const url = 'https://mp.weixin.qq.com/s/ArticleSlug#rd'
+  let notice
+  api.readTitle = async () => ''
+  api.unavailable = kind => { notice = kind }
+  assert.equal(await plugin.pasteLink(url, api, signal()), false)
+  assert.equal(notice, 'wechat'); assert.equal(s.chips.length, 0); assert.equal(s.text, `看 ${url}`)
+})
+
+test('replace the selection in a sentence after an earlier chip and an identical literal link', async () => {
+  const prefix = '看📄 \ufffc ' + wiki + '\n这里 ', suffix = ' 再写摘要'
+  const { api, s } = actionsFor(prefix + '占位' + suffix, prefix.length, prefix.length + 2)
+  assert.equal(await plugin.pasteLink(wiki, api, signal()), true)
+  assert.equal(s.chips[0].span.start, prefix.length)
+  assert.equal(s.text, prefix + '\ufffc' + suffix)
+})
+
+test('normal text, multiple links and nonmatching URLs are not intercepted', () => {
+  const { s, api } = actionsFor('原文', 0)
+  for (const text of [`说明 ${doc}`, `${doc}\n${wiki}`, `${doc} ${wiki}`, 'file:///tmp/index.html',
+    `http://team.feishu.cn/docx/${token}`, `https://team.feishu.cn/sheets/${token}`,
+    `https://localhost/wiki/${token}`, doc.replace('team.feishu.cn', 'u@team.feishu.cn'),
+    doc.replace('team.feishu.cn', 'team.feishu.cn:3000'), `${wiki}/extra`]) {
+    assert.equal(plugin.pasteLink(text, api, signal()), null, text)
+  }
+  assert.equal(s.text, '原文')
+  assert.equal(s.requests.length, 0)
+})
+
+test('lookup drops all parameters, reference drops repeated/case-insensitive credential keys only', () => {
+  const info = plugin.parseLink(` ${wiki}/?Access_TOKEN=first&from=search&access_token=second&disposable_login_token=third&disposable_login_token=fourth#block `)
+  assert.equal(info.lookup, wiki)
+  assert.equal(info.ref, `${wiki}/?from=search#block`)
+})
+
+test('strip known credential fields in fragments without altering normal paragraph anchors', async () => {
+  for (const [hash, keep] of [
+    ['#access_token=sample', ''], ['#?%61ccess_token=sample&from=copy', '#?from=copy'],
+    ['#block42?disposable_login_token=one&refresh_token=two', '#block42'],
+    ['#block42&ID_TOKEN=sample', '#block42'], ['#scroll=%e4%b8%ad&access_token=sample', '#scroll=%e4%b8%ad'],
+    ['#paragraph%2F42', '#paragraph%2F42'],
+  ]) {
+    const { api, s } = actionsFor('', 0)
+    const pending = plugin.pasteLink(wiki + hash, api, signal())
+    assert.equal(s.text, wiki + keep)
+    assert.equal(await pending, true)
+    assert.deepEqual(s.requests, [wiki])
+    assert.equal(await source.codec.serialize(s.chips[0].reference.ref, signal()), wiki + keep)
+  }
+})
+
+test('two retained sessions: only the explicitly addressed session consumes the reference', async () => {
+  const a = actionsFor(wiki, wiki.length), b = actionsFor('', 0)
+  a.s.draftRev = b.s.draftRev + 1 // same revision and replaceable URL after B pastes
+  const handlers = new Map([a, b].map(({ api }) => [api.session, api.session.bail.bind(api.session)]))
+  for (const context of handlers.keys()) context.bail = (origin, event, data) => {
+    if (typeof origin === 'string') return handlers.get(a.api.session)(a.api.session, origin, event)
+    return handlers.get(origin)(origin, event, data)
+  }
+  assert.equal(await plugin.pasteLink(wiki, b.api, signal()), true)
+  assert.equal(a.s.text, wiki)
+  assert.equal(a.s.chips.length, 0)
+  assert.equal(b.s.chips.length, 1)
+})
+
+test('no-op navigation, copy and modifiers do not cancel; submit, edit, IME and blur do', () => {
+  const card = new EventTarget(), view = new EventTarget()
+  let count = 0
+  const off = plugin.watchInterruptions(card, view, () => { count++ })
+  const key = (name, metaKey = false) => card.dispatchEvent(Object.assign(new Event('keydown'), { key: name, metaKey }))
+  key('Shift'); key('Meta'); key('ArrowRight'); key('c', true); assert.equal(count, 0)
+  key('Enter'); card.dispatchEvent(new Event('beforeinput')); card.dispatchEvent(new Event('compositionstart')); view.dispatchEvent(new Event('blur'))
+  assert.equal(count, 4)
+  off(); key('Escape'); view.dispatchEvent(new Event('blur'))
+  assert.equal(count, 4)
+})
+
+test('padded clipboard: preserve plain whitespace around a normalized link, including a newline, and the typing position', async () => {
+  for (const suffix of ['\n', ' ', '\t', '  \n  ']) {
+    const { api, s } = actionsFor('参考：下一段', 3)
+    const pending = plugin.pasteLink('  ' + wiki + '?disposable_login_token=sample' + suffix, api, signal())
+    assert.equal(s.text, '参考：  ' + wiki + suffix + '下一段')
+    assert.equal(await pending, true)
+    const expected = '参考：  \ufffc' + suffix + '下一段'
+    assert.equal(s.text, expected)
+    assert.equal(s.start, expected.indexOf('下一段')); assert.equal(s.end, s.start)
+    assert.equal(expected.replace('\ufffc', await source.codec.serialize(s.chips[0].reference.ref, signal())), '参考：  ' + wiki + suffix + '下一段')
+  }
+  const { api, s } = actionsFor('请看：下一段', 3)
+  api.readTitle = async () => ''
+  assert.equal(await plugin.pasteLink('\t' + doc + '\n', api, signal()), false)
+  assert.equal(s.text, '请看：\t' + doc + '\n下一段')
+})
+
+for (const interrupted of ['move caret', 'edit draft', 'switch session', 'cancel lookup']) {
+  test(`late result after ${interrupted} cannot replace text or raise a notice`, async () => {
+    const { s, api } = actionsFor('请看 ', 3)
+    const controller = new AbortController(), lookup = Promise.withResolvers()
+    api.readTitle = () => lookup.promise
+    const pending = plugin.pasteLink(wiki, api, controller.signal)
+    if (interrupted === 'move caret') s.start = s.end = 0
+    if (interrupted === 'edit draft') { s.draftRev++; s.text += '另写' }
+    if (interrupted === 'switch session') s.current = false
+    if (interrupted === 'cancel lookup') controller.abort()
+    const text = s.text
+    lookup.resolve('迟到的标题')
+    assert.equal(await pending, false)
+    assert.equal(s.text, text)
+    assert.equal(s.chips.length + s.notices, 0)
+  })
+}
+
+for (const failure of ['no access/title', 'network failure']) {
+  test(`${failure}: retain a usable clean URL and notify only the originating input`, async () => {
+    const { s, api } = actionsFor('请看  谢谢', 3)
+    api.readTitle = async () => { if (failure === 'network failure') throw Error('offline'); return '' }
+    assert.equal(await plugin.pasteLink(doc + '?disposable_login_token=sample', api, signal()), false)
+    assert.equal(s.text, '请看 ' + doc + ' 谢谢')
+    assert.equal(s.chips.length, 0)
+    assert.equal(s.notices, 1)
+  })
+}
+
+test('do not consume paste if its session is unavailable or its initial insertion refused', () => {
+  const { api, s } = actionsFor('', 0)
+  s.current = false
+  assert.equal(plugin.pasteLink(doc, api, signal()), null)
+  s.current = true
+  api.actions.insertText = () => false
+  assert.equal(plugin.pasteLink(doc, api, signal()), null)
+  assert.equal(s.requests.length, 0)
+})
