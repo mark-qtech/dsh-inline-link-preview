@@ -87,6 +87,75 @@ test('no title or transport failure: title-only response fails closed and negati
   }
 })
 
+test('npm package pages use only the fixed registry path and verify name/version before returning a title', async () => {
+  const requested = 'https://www.npmjs.com/package/dsh-inline-link-preview/v/0.5.0-beta.1?tab=readme#details'
+  const registryUrl = 'https://registry.npmjs.org/dsh-inline-link-preview/0.5.0-beta.1'
+  let jsonReads = 0, htmlReads = 0
+  const lookup = createMetadataLookup({
+    publicDnsFallback: true,
+    async readJson(url, options) {
+      jsonReads++
+      assert.equal(url, registryUrl)
+      assert.equal(options.publicDnsFallback, true)
+      assert.ok(options.signal instanceof AbortSignal)
+      assert.equal(options.allowUrl(new URL(registryUrl)), true)
+      for (const denied of [registryUrl + '?x=1', registryUrl + '/other', 'https://registry.npmjs.org.evil.example/pkg', 'http://registry.npmjs.org/pkg']) {
+        assert.equal(options.allowUrl(new URL(denied)), false)
+      }
+      return { name: 'dsh-inline-link-preview', version: '0.5.0-beta.1', description: '<ignored>' }
+    },
+    async readHtml() { htmlReads++; throw Error('not expected') },
+  })
+  const get = createHandler(makeCtx(owner), lookup)
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual((await invoke(get, requested)).body, { ok: true, kind: 'web', title: 'dsh-inline-link-preview@0.5.0-beta.1 - npm' })
+  }
+  assert.equal(jsonReads, 1)
+  assert.equal(htmlReads, 0)
+  assert.equal((await invoke(get, requested + '&token=fixture')).statusCode, 400)
+})
+
+test('invalid npm registry metadata cannot create a chip; ordinary HTML fallback shares privacy and timeout options', async () => {
+  const requested = 'https://www.npmjs.com/package/pkg/v/1.2.3'
+  const cases = [{ name: 'wrong', version: '1.2.3' }, { name: 'pkg', version: '2.0.0' }, null]
+  for (const data of cases) {
+    let registrySignal, registryBudget
+    const lookup = createMetadataLookup({
+      async readJson(_url, options) {
+        registrySignal = options.signal; registryBudget = options.budget
+        assert.equal(options.publicDnsFallback, false); assert.ok(Object.isFrozen(registryBudget))
+        return data
+      },
+      async readHtml(url, options) {
+        assert.equal(url, requested)
+        assert.equal(options.publicDnsFallback, false)
+        assert.equal(options.signal, registrySignal)
+        assert.equal(options.budget, registryBudget)
+        assert.equal(options.allowUrl(new URL(url)), true)
+        return { url, html: '<html></html>' }
+      },
+    })
+    assert.deepEqual(await lookup(parseLink(requested)), { ok: false, error: 'unavailable' })
+  }
+  const fallback = createMetadataLookup({
+    async readJson() { throw Error('503') },
+    async readHtml(url) { return { url, html: '<title>Original npm page</title>' } },
+  })
+  assert.equal((await fallback(parseLink(requested))).title, 'Original npm page')
+})
+
+test('npm lookalike hosts and unsupported npm routes do not reach registry adapter', async () => {
+  let jsonReads = 0
+  const lookup = createMetadataLookup({
+    async readJson() { jsonReads++; throw Error('not expected') },
+    async readHtml(url) { return { url, html: '<title>Public page</title>' } },
+  })
+  for (const url of ['https://www.npmjs.com.evil.org/package/pkg', 'https://www.npmjs.com/package/pkg/v/latest', 'https://www.npmjs.com/loginx']) {
+    assert.equal((await lookup(parseLink(url))).title, 'Public page')
+  }
+  assert.equal(jsonReads, 0)
+})
+
 test('same-URL concurrent lookups share work, unique active requests are bounded', async () => {
   let count = 0
   const ready = Promise.withResolvers()

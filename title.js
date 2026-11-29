@@ -150,7 +150,7 @@ function* pageParts(html) {
 /** Extract only static page metadata (or the WeChat article heading) from a fetched HTML prefix. */
 export function extractPageTitle(html, kind) {
   if (typeof html !== 'string' || !['github', 'wechat', 'web'].includes(kind)) return ''
-  let og = '', document = '', article = '', heading = null
+  let og = '', document = '', twitter = '', article = '', heading = null
   for (const part of pageParts(html.slice(0, MAX_HTML))) {
     if (typeof part === 'string') {
       if (heading) heading.chunks.push(part)
@@ -164,10 +164,14 @@ export function extractPageTitle(html, kind) {
       const result = label(part.title, kind)
       if (result.gate) return '' // don't trust stale OG metadata on a sign-in/error page
       document ||= result.text
-    } else if (!closing && name === 'meta' && [attrs.property, attrs.name].some(x => x?.trim().toLowerCase() === 'og:title')) {
-      const result = label(attrs.content ?? '', kind)
-      if (result.gate) return ''
-      og ||= result.text
+    } else if (!closing && name === 'meta') {
+      const keys = [attrs.property, attrs.name].map(value => value?.trim().toLowerCase())
+      if (keys.includes('og:title') || keys.includes('twitter:title')) {
+        const result = label(attrs.content ?? '', kind)
+        if (result.gate) return '' // a gate in any recognized title invalidates stale metadata
+        if (keys.includes('og:title')) og ||= result.text
+        if (keys.includes('twitter:title')) twitter ||= result.text
+      }
     } else if (!closing && name === 'form' && attrs.id === 'challenge-form') return ''
     else if (name === 'h1' || (kind === 'wechat' && name === 'h2')) {
       if (!closing) heading = { name, article: kind === 'wechat' && attrs.id?.trim() === 'activity-name', chunks: [] }
@@ -179,5 +183,8 @@ export function extractPageTitle(html, kind) {
       }
     } else if (heading && name === 'br' && !closing) heading.chunks.push(' ')
   }
-  return article || og || document
+  // Unmarked headings can be hidden, navigation or login content. This metadata
+  // scanner cannot establish visibility or page intent, so only WeChat's explicit
+  // article marker is trusted as a heading source.
+  return article || og || document || twitter
 }

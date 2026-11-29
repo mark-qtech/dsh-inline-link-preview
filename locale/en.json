@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Inline link previews",
-    "description": "Paste one link in the composer to see a document icon and its title in place. Copy and send keep the URL. Feishu/Lark docs and wikis need a signed-in lark-cli; public GitHub pages, WeChat articles and other webpages are requested anonymously on paste. If a title is unavailable, the URL stays editable."
+    "description": "Paste one link in the composer to see a document icon and its title in place. Copy and send keep the URL. Feishu/Lark docs and wikis need a signed-in lark-cli; public GitHub and npm pages, WeChat articles and other webpages are requested anonymously on paste. If a title is unavailable, the URL stays editable."
   }
 }

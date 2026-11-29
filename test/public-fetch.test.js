@@ -5,7 +5,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
-import { isPublicPageUrl, readPublicHtml } from '../public-fetch.js'
+import { createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from '../public-fetch.js'
 
 const page = 'https://news.example.com/story', ipv4 = '93.184.216.34', ipv6 = '2606:4700:4700::1111'
 const rejected = promise => assert.rejects(promise, { name: 'Error', message: 'public HTML unavailable' })
@@ -216,6 +216,39 @@ test('the HTTP byte budget is shared across hops and includes data outside the d
   assert.ok(calls.http.at(-1).req.destroyed)
 })
 
+test('JSON and HTML fallback share a single opaque wire budget', async t => {
+  const chunk = Buffer.alloc(64 * 1024), budget = createPublicBudget()
+  assert.ok(Object.isFrozen(budget))
+  const calls = network(t, [
+    { status: 503, headers: { 'content-type': 'application/json' }, wire: Array(4).fill(chunk) },
+    { body: '<html><title>Would exceed budget</title>', wire: Array(5).fill(chunk) },
+  ])
+  await rejected(readPublicJson(page, { budget }))
+  await rejected(readPublicHtml(page, { budget }))
+  assert.equal(calls.http.length, 2)
+  assert.ok(calls.http[1].req.destroyed)
+  assert.equal(calls.http[1].res, undefined)
+  await rejected(readPublicHtml(page, { budget: {} }))
+  assert.equal(calls.http.length, 2, 'invented budget tokens cannot authorize a request')
+})
+
+test('an exact-limit redirect cannot initiate another DNS lookup or request', async t => {
+  const chunk = Buffer.alloc(64 * 1024)
+  const calls = network(t, [{ status: 302, headers: { location: '/next' }, wire: Array(8).fill(chunk) }])
+  await rejected(readPublicHtml(page))
+  assert.equal(calls.dns.length, 2)
+  assert.equal(calls.http.length, 1)
+})
+
+test('an exact-limit final response is accepted but cannot fund another attempt', async t => {
+  const chunk = Buffer.alloc(64 * 1024), budget = createPublicBudget()
+  const calls = network(t, [{ body: '<html><title>At the limit</title>', wire: Array(8).fill(chunk) }])
+  assert.match((await readPublicHtml(page, { budget })).html, /At the limit/)
+  await rejected(readPublicHtml(page, { budget }))
+  assert.equal(calls.dns.length, 2)
+  assert.equal(calls.http.length, 1)
+})
+
 test('the total deadline cancels unresolved DNS; late DNS completion cannot start a request', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const slow = Promise.withResolvers(), calls = network(t, [], (_host, family) => family === 4 ? slow.promise : [])
@@ -245,4 +278,155 @@ test('transport errors and protocol upgrades are sanitized and release the socke
   await rejected(readPublicHtml(page))
   await rejected(readPublicHtml(page))
   assert.ok(calls.http.every(({ req }) => req.destroyed))
+})
+
+const dohAnswer = (family, answers = []) => ({
+  headers: { 'content-type': 'application/dns-json' },
+  body: JSON.stringify({ Status: 0, Answer: answers.map(data => ({ type: family === 4 ? 1 : 28, data })) }),
+})
+const fakeAnswers = (_host, family) => family === 4 ? ['198.18.0.34'] : []
+
+test('an exact-limit DNS fallback cannot initiate the target connection', async t => {
+  const chunk = Buffer.alloc(64 * 1024)
+  const calls = network(t, [
+    { ...dohAnswer(4, [ipv4]), wire: Array(4).fill(chunk) },
+    { ...dohAnswer(6, []), wire: Array(4).fill(chunk) },
+  ], fakeAnswers)
+  await rejected(readPublicHtml(page, { publicDnsFallback: true }))
+  assert.equal(calls.http.length, 2)
+  assert.ok(calls.http.every(({ options }) => options.hostname === '1.1.1.1'))
+})
+
+test('public DNS is opt-in; fake addresses are never connected even without fallback', async t => {
+  const calls = network(t, [], fakeAnswers)
+  await rejected(readPublicHtml(page))
+  assert.equal(calls.http.length, 0)
+})
+
+test('opted-in fake-IP DNS fallback sends only the hostname to a fixed pinned DNS endpoint', async t => {
+  const calls = network(t, [dohAnswer(4, [ipv4]), dohAnswer(6, [ipv6]), { body: '<html><title>OK</title>' }], fakeAnswers)
+  const result = await readPublicHtml(`${page}?article=example#anchor`, { publicDnsFallback: true })
+  assert.match(result.html, /<title>OK/)
+  assert.equal(calls.http.length, 3)
+  for (const { options } of calls.http.slice(0, 2)) {
+    assert.equal(options.hostname, '1.1.1.1')
+    assert.equal(options.servername, 'cloudflare-dns.com')
+    assert.equal(options.rejectUnauthorized, true)
+    assert.deepEqual(options.headers, { Host: 'cloudflare-dns.com', Accept: 'application/dns-json', 'Accept-Encoding': 'identity' })
+    const request = new URL(options.path, 'https://cloudflare-dns.com')
+    assert.equal(request.pathname, '/dns-query')
+    assert.equal(request.searchParams.get('name'), 'news.example.com')
+    assert.ok(['A', 'AAAA'].includes(request.searchParams.get('type')))
+    assert.equal(request.searchParams.size, 2)
+    assert.doesNotMatch(options.path, /story|article|anchor/)
+  }
+  const target = calls.http[2].options
+  assert.equal(target.hostname, ipv4)
+  assert.equal(target.servername, 'news.example.com')
+  assert.equal(target.path, '/story?article=example')
+})
+
+test('a normal system DNS answer does not contact the public DNS fallback', async t => {
+  const calls = network(t, [{ body: '<html>normal</html>' }])
+  assert.match((await readPublicHtml(page, { publicDnsFallback: true })).html, /normal/)
+  assert.equal(calls.http.length, 1)
+  assert.equal(calls.http[0].options.hostname, ipv4)
+})
+
+test('mixed fake, public, private, or malformed system answers never trigger fallback', async t => {
+  let v4, v6
+  const calls = network(t, [], (_host, family) => family === 4 ? v4 : v6)
+  for (const [a, b] of [
+    [['198.18.0.1', ipv4], []], [['198.18.0.1', '10.0.0.1'], []], [['198.18.0.1'], [ipv6]],
+    [['198.18.0.1'], ['::1']], [['198.18.0.1', 'invalid'], []], [[], []],
+  ]) {
+    v4 = a; v6 = b
+    await rejected(readPublicHtml(page, { publicDnsFallback: true }))
+  }
+  assert.equal(calls.http.length, 0)
+})
+
+test('fallback answers are rechecked in both families; private, malformed or mixed IPs never reach a target socket', async t => {
+  const cases = [
+    [dohAnswer(4, ['10.0.0.1']), dohAnswer(6, [])],
+    [dohAnswer(4, [ipv4, '198.18.0.34']), dohAnswer(6, [])],
+    [dohAnswer(4, [ipv4]), dohAnswer(6, ['::1'])],
+    [dohAnswer(4, ['invalid']), dohAnswer(6, [ipv6])],
+    [dohAnswer(4, []), dohAnswer(6, [])],
+    [dohAnswer(4, Array(65).fill(ipv4)), dohAnswer(6, [])],
+  ]
+  const calls = network(t, cases.flat(), fakeAnswers)
+  for (const _case of cases) await rejected(readPublicHtml(page, { publicDnsFallback: true }))
+  assert.equal(calls.http.length, cases.length * 2)
+  assert.ok(calls.http.every(({ options }) => options.hostname === '1.1.1.1'))
+})
+
+test('fallback DNS refuses redirects, status failures, bad encodings, duplicate headers and oversized or invalid JSON', async t => {
+  const bad = [
+    { status: 302, headers: { location: 'https://elsewhere.org/' } },
+    { status: 403, headers: { 'content-type': 'application/dns-json' } },
+    { headers: { 'content-type': ['application/dns-json', 'text/html'] } },
+    { headers: { 'content-type': 'application/dns-json', 'content-encoding': 'gzip' } },
+    { headers: { 'content-type': 'text/html' }, body: '<html>wrong</html>' },
+    { headers: { 'content-type': 'application/dns-json' }, body: '{' },
+    { headers: { 'content-type': 'application/dns-json' }, body: ' '.repeat(16 * 1024 + 1) },
+    { headers: { 'content-type': 'application/dns-json' }, body: JSON.stringify({ Status: 3 }) },
+    { headers: { 'content-type': 'application/dns-json' }, body: JSON.stringify({ Status: 0, Answer: [{ type: 28, data: ipv6 }] }) },
+  ]
+  const calls = network(t, bad.flatMap(reply => [reply, dohAnswer(6)]), fakeAnswers)
+  for (const _case of bad) await rejected(readPublicHtml(page, { publicDnsFallback: true }))
+  assert.equal(calls.http.length, bad.length * 2)
+  assert.ok(calls.http.every(({ options }) => options.hostname === '1.1.1.1'))
+})
+
+test('caller cancellation stops pending DNS before a connection can be made', async t => {
+  const slow = Promise.withResolvers(), control = new AbortController()
+  const calls = network(t, [], (_host, family) => family === 4 ? slow.promise : [])
+  const done = rejected(readPublicJson(page, { signal: control.signal }))
+  control.abort()
+  await done
+  slow.resolve([ipv4]); await new Promise(setImmediate)
+  assert.equal(calls.http.length, 0)
+  assert.equal(calls.cancelled, 1)
+})
+
+test('fallback DNS queries share the total deadline and stalled requests are aborted', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const opened4 = Promise.withResolvers(), opened6 = Promise.withResolvers()
+  const first = new PassThrough(), second = new PassThrough()
+  const calls = network(t, [
+    { body: first, headers: { 'content-type': 'application/dns-json' }, opened: opened4.resolve },
+    { body: second, headers: { 'content-type': 'application/dns-json' }, opened: opened6.resolve },
+  ], fakeAnswers)
+  const done = rejected(readPublicHtml(page, { publicDnsFallback: true }))
+  await Promise.all([opened4.promise, opened6.promise])
+  t.mock.timers.tick(6000)
+  await done
+  assert.ok(first.destroyed && second.destroyed)
+  assert.ok(calls.http.every(({ req }) => req.destroyed))
+  assert.equal(calls.cancelled, 1)
+})
+
+test('HTTPS pages cannot downgrade to HTTP on a redirect', async t => {
+  const calls = network(t, [{ status: 302, headers: { location: 'http://news.example.com/plain' } }])
+  await rejected(readPublicHtml(page))
+  assert.equal(calls.http.length, 1)
+  assert.equal(calls.dns.length, 2)
+})
+
+test('bounded JSON requires HTTPS, exact JSON type and no redirects', async t => {
+  const calls = network(t, [
+    { headers: { 'content-type': 'application/json; charset=utf-8' }, body: '{"name":"ok"}' },
+    { status: 302, headers: { location: '/next' } },
+    { headers: { 'content-type': 'text/html' }, body: '{"name":"bad"}' },
+    { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: '{"name":"bad"}' },
+    { headers: { 'content-type': 'application/json' }, body: '{"x":"' + 'x'.repeat(128 * 1024) + '"}' },
+    { headers: { 'content-type': 'application/json' }, body: '{' },
+    { headers: { 'content-type': 'application/json' }, body: Buffer.from([0xff]) },
+  ])
+  assert.deepEqual(await readPublicJson(page), { name: 'ok' })
+  assert.equal(calls.http[0].options.headers.Accept, 'application/json')
+  for (let i = 0; i < 6; i++) await rejected(readPublicJson(page))
+  await rejected(readPublicJson('http://news.example.com/'))
+  assert.equal(calls.http.length, 7)
 })

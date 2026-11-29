@@ -3,7 +3,8 @@ import { constants as fsConstants } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { parseLink } from './link-policy.js'
-import { isPublicPageUrl, readPublicHtml } from './public-fetch.js'
+import { createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from './public-fetch.js'
+import { parseNpmPage, extractNpmTitle } from './npm-adapter.js'
 import { extractPageTitle } from './title.js'
 
 const ROUTE = '/feishu-link-preview'
@@ -11,6 +12,7 @@ const CACHE_TTL_MS = 10 * 60 * 1000
 const FAILURE_TTL_MS = 60 * 1000
 const MAX_CACHE_ENTRIES = 200
 const INSPECT_TIMEOUT_MS = 8000
+const NPM_TIMEOUT_MS = 8000 // one deadline across registry lookup and optional HTML fallback
 const MAX_INFLIGHT = 8
 const MAX_TITLE = 200
 const CLI_CANDIDATES = [
@@ -118,7 +120,9 @@ async function inspectFeishu(url) {
 
 // Per plugin activation, title-only in-memory cache. The public branch gets no lark-cli identity,
 // browser state, DSH request headers or fallback that renders/executes the target page.
-export function createMetadataLookup({ inspectDocument = inspectFeishu, readHtml = readPublicHtml } = {}) {
+export function createMetadataLookup({
+  inspectDocument = inspectFeishu, readHtml = readPublicHtml, readJson = readPublicJson, publicDnsFallback = false,
+} = {}) {
   const cache = new Map(), inflight = new Map()
   return async target => {
     const key = target.lookup
@@ -129,7 +133,25 @@ export function createMetadataLookup({ inspectDocument = inspectFeishu, readHtml
     const job = Promise.resolve().then(async () => {
       if (isDoc(target.kind)) return inspectDocument(key)
       const allowUrl = url => allowedHop(target.kind, url)
-      const page = await readHtml(key, { allowUrl })
+      const npm = target.kind === 'web' ? parseNpmPage(target.ref) : null
+      const signal = npm ? AbortSignal.timeout(NPM_TIMEOUT_MS) : undefined
+      const budget = npm ? createPublicBudget() : undefined
+      if (npm) {
+        try {
+          // Registry identity is constructed from validated components, never from page metadata.
+          // Do not forward the user's query/fragment or follow redirects to another endpoint.
+          const data = await readJson(npm.registryUrl, {
+            allowUrl: url => url.href === npm.registryUrl,
+            publicDnsFallback, signal, budget,
+          })
+          const title = extractNpmTitle(npm, data)
+          if (title) return title
+        } catch {
+          // A normal HTML page may still work when registry metadata is unavailable.
+        }
+        signal.throwIfAborted()
+      }
+      const page = await readHtml(key, { allowUrl, publicDnsFallback, signal, budget })
       return extractPageTitle(page.html, parseLink(String(page.url))?.kind ?? target.kind)
     }).then(title => {
       const label = safeLabel(title)
@@ -177,12 +199,15 @@ export function createHandler(ctx, metadataFor = createMetadataLookup()) {
 }
 
 export function apply(ctx) {
+  // Opt-in protects existing users from silently sending domains to another DNS provider.
+  const publicDnsFallback = process.env.DSH_INLINE_PREVIEW_CLOUDFLARE_DNS === '1'
+  const metadataFor = createMetadataLookup({ publicDnsFallback })
   ctx.effect(
     () =>
       ctx.webServer.register({
         kind: 'exact',
         path: ROUTE,
-        handler: createHandler(ctx),
+        handler: createHandler(ctx, metadataFor),
       }),
     'feishu-link-preview: document metadata route',
   )
