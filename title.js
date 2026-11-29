@@ -10,17 +10,91 @@ const named = new Map(Object.entries({
   bull: '•', copy: '©', reg: '®', trade: '™', times: '×', divide: '÷', euro: '€',
   pound: '£', yen: '¥', cent: '¢', deg: '°', eacute: 'é', Eacute: 'É',
   lrm: '', rlm: '', shy: '', zwj: '\u200d', zwnj: '\u200c',
+  colon: ':', excl: '!', period: '.', quest: '?', vert: '|', verbar: '|', VerticalLine: '|',
+  Tab: '\t', NewLine: '\n', NonBreakingSpace: '\u00a0', emsp13: '\u2004', emsp14: '\u2005',
+  hairsp: '\u200a', MediumSpace: '\u205f', numsp: '\u2007', puncsp: '\u2008',
+  ThickSpace: '\u205f\u200a', ThinSpace: '\u2009', VeryThinSpace: '\u200a',
+  NoBreak: '', ZeroWidthSpace: '', NegativeMediumSpace: '', NegativeThickSpace: '',
+  NegativeThinSpace: '', NegativeVeryThinSpace: '', af: '', ApplyFunction: '',
+  ic: '', InvisibleComma: '', it: '', InvisibleTimes: '',
 }))
 
-function plain(raw) {
-  const text = raw.replace(/&#(?:x([\da-f]+)|(\d+));?|&([a-z][a-z\d]{0,31});|&(amp|quot|lt|gt|nbsp)(?![a-z\d=;])/gi,
+// Compare attribute values after ONE character-reference decode, without label
+// sanitization: deleting controls or directional marks could invent an ID/key.
+// These are the named references that can form a recognized key (colon) or
+// leading/trailing whitespace trimmed by the existing metadata comparisons.
+const attributeNames = new Map(Object.entries({
+  amp: '&', AMP: '&', colon: ':', Tab: '\t', NewLine: '\n', nbsp: '\u00a0',
+  NonBreakingSpace: '\u00a0', ensp: '\u2002', emsp: '\u2003', emsp13: '\u2004', emsp14: '\u2005',
+  numsp: '\u2007', puncsp: '\u2008', thinsp: '\u2009', ThinSpace: '\u2009',
+  hairsp: '\u200a', VeryThinSpace: '\u200a', MediumSpace: '\u205f', ThickSpace: '\u205f\u200a',
+}))
+
+// Numeric character references 0x80–0x9F use HTML's Windows-1252 replacements.
+const c1 = {
+  128: 0x20ac, 130: 0x201a, 131: 0x0192, 132: 0x201e, 133: 0x2026, 134: 0x2020, 135: 0x2021,
+  136: 0x02c6, 137: 0x2030, 138: 0x0160, 139: 0x2039, 140: 0x0152, 142: 0x017d,
+  145: 0x2018, 146: 0x2019, 147: 0x201c, 148: 0x201d, 149: 0x2022, 150: 0x2013,
+  151: 0x2014, 152: 0x02dc, 153: 0x2122, 154: 0x0161, 155: 0x203a, 156: 0x0153,
+  158: 0x017e, 159: 0x0178,
+}
+function numericReference(hex, decimal) {
+  const n = hex ? Number.parseInt(hex, 16) : Number(decimal)
+  return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(c1[n] ?? n) : '\ufffd'
+}
+
+function decodeReferences(raw, names) {
+  return raw.replace(/&#(?:x([\da-f]+)|(\d+));?|&([a-z][a-z\d]{0,31});|&(amp|quot|lt|gt|nbsp)(?![a-z\d=;])/gi,
     (whole, hex, decimal, name, legacy) => {
-      if (name || legacy) return named.get(name || legacy) ?? whole
-      const n = hex ? Number.parseInt(hex, 16) : Number(decimal)
-      return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : '\ufffd'
+      if (name || legacy) return names.get(name || legacy) ?? whole
+      return numericReference(hex, decimal)
     })
+}
+
+const attribute = raw => raw === undefined ? undefined : decodeReferences(raw, attributeNames)
+
+// Complete HTML legacy names permitted without a semicolon. Unsupported ones
+// cause a candidate to fail closed rather than leak an undecoded reference.
+const legacyNames = new Set(('Aacute aacute Acirc acirc acute AElig aelig Agrave agrave AMP amp Aring aring ' +
+  'Atilde atilde Auml auml brvbar Ccedil ccedil cedil cent COPY copy curren deg divide Eacute eacute ' +
+  'Ecirc ecirc Egrave egrave ETH eth Euml euml frac12 frac14 frac34 GT gt Iacute iacute Icirc icirc iexcl ' +
+  'Igrave igrave iquest Iuml iuml laquo LT lt macr micro middot nbsp not Ntilde ntilde Oacute oacute ' +
+  'Ocirc ocirc Ograve ograve ordf ordm Oslash oslash Otilde otilde Ouml ouml para plusmn pound QUOT quot ' +
+  'raquo REG reg sect shy sup1 sup2 sup3 szlig THORN thorn times Uacute uacute Ucirc ucirc Ugrave ugrave ' +
+  'uml Uuml uuml Yacute yacute yen yuml').split(' '))
+
+function decodeLabel(raw, inAttribute = false) {
+  let uncertain = false
+  const text = raw.replace(/&#(?:x([\da-f]+)|(\d+));?|&([a-z][a-z\d]*);|&([a-z][a-z\d]*)/gi,
+    (whole, hex, decimal, name, partial, offset) => {
+      if (hex || decimal) return numericReference(hex, decimal)
+      if (name) {
+        if (named.has(name)) return named.get(name)
+        uncertain = true // unknown (or valid but unsupported) named reference
+        return whole
+      }
+      // A semicolonless legacy name can be a prefix in text. In an attribute,
+      // HTML leaves it literal when the next character is alphanumeric or '='.
+      for (let n = Math.min(6, partial.length); n > 0; n--) {
+        const legacy = partial.slice(0, n)
+        if (!legacyNames.has(legacy)) continue
+        const next = raw[offset + 1 + n] ?? ''
+        if (inAttribute && /[a-z\d=]/i.test(next)) return whole
+        if (!named.has(legacy)) { uncertain = true; return whole }
+        return named.get(legacy) + partial.slice(n)
+      }
+      return whole // a literal ampersand, not an HTML character reference
+    })
+  return { text, uncertain }
+}
+
+function sanitize(text) {
   return text.replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Bidi_Control}\p{Cs}\u00ad\u200b\u2060-\u206f\ufffc]/gu, '')
     .replace(/\s+/gu, ' ').trim()
+}
+
+function plain(raw) {
+  return sanitize(decodeLabel(raw).text)
 }
 
 // Match status phrases, not keywords: a real issue titled “Fix sign-in error” is useful.
@@ -50,8 +124,12 @@ const generic = /^(?:home|homepage|index(?:\.html?)?|untitled(?: (?:page|documen
 const wechatBrand = /^(?:微信公众平台|公众号|微信公众号(?:平台)?|微信|weixin|wechat|(?:wechat|weixin) official accounts? platform)$/iu
 const githubBrand = /^github(?:\.com)?$/i
 
-function label(raw, kind) {
-  const text = plain(raw)
+function label(raw, kind, inAttribute = false) {
+  const decoded = decodeLabel(raw, inAttribute)
+  // A candidate whose named references we cannot decode is not safe evidence.
+  // A later duplicate must not hide a gate behind an unsupported reference.
+  if (decoded.uncertain) return { gate: true, text: '' }
+  const text = sanitize(decoded.text)
   // Bound all phrase/segment matching, independent of the size of an attribute or title.
   const sample = text.slice(0, 1000)
   const parts = sample.split(/\s+[-·—–]\s+|[|｜]/u).map(s => s.trim().replace(/[.!?…。！？]+$/u, '').toLowerCase())
@@ -97,24 +175,103 @@ function tagAt(html, at) {
         value = html.slice(begin, i)
       }
     }
-    if ((key === 'id' || key === 'property' || key === 'name' || key === 'content') && attrs[key] === undefined) attrs[key] = value
+    if ((key === 'id' || key === 'property' || key === 'name' || key === 'content' || key === 'inert') && attrs[key] === undefined) attrs[key] = value
   }
   return { incomplete: true }
 }
 
 const rawEnd = new Map('script style title textarea noscript iframe xmp noembed noframes'.split(' ')
   .map(name => [name, new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'ig')]))
+// HTML script data has escaped and double-escaped states; an apparent closing
+// tag in the latter is still script text. Only inspect tokenizer delimiters,
+// never script data as metadata or code.
+const scriptTokens = /<!--|-->|<\/?script(?=[\t\n\f\r />])/ig
+function scriptClose(html, start) {
+  let state = 'data', match
+  scriptTokens.lastIndex = start
+  while ((match = scriptTokens.exec(html))) {
+    const token = match[0].toLowerCase()
+    if (token === '<!--') {
+      if (state === 'data') state = 'escaped'
+      // The two dashes are already part of the marker, so <!--> and <!--->
+      // immediately return from any escaped state to script data.
+      while (html[scriptTokens.lastIndex] === '-') scriptTokens.lastIndex++
+      if (html[scriptTokens.lastIndex] === '>') { scriptTokens.lastIndex++; state = 'data' }
+    } else if (token === '-->' && state !== 'data') state = 'data'
+    else if (token === '<script' && state === 'escaped') state = 'double'
+    else if (token === '</script') {
+      if (state !== 'double') return match
+      state = 'escaped'
+    }
+  }
+  return null
+}
 const inert = new Set(['template', 'svg', 'math'])
+const voidElements = new Set('area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr'.split(' '))
+// These HTML start tags break out of SVG/MathML in an HTML parser. Refuse the
+// page instead of pretending our bounded scanner implements the tree builder.
+const foreignBreakout = new Set(('b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 ' +
+  'head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var font').split(' '))
+const foreignEndBreakout = new Set(['br', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'body', 'html'])
+// Foreign HTML integration points can cause otherwise foreign-looking tags to
+// be reprocessed as HTML. Conservatively distrust later raw-title candidates.
+const foreignIntegration = new Set(['foreignobject', 'desc', 'annotation-xml', 'mi', 'mo', 'mn', 'ms', 'mtext'])
+// In HTML select mode most tags are ignored instead of using their usual
+// tokenizer/tree behavior; script and template are handled specially there.
+const selectStarts = new Set(['option', 'optgroup', 'hr', 'script', 'template'])
+const selectEnds = new Set(['option', 'optgroup', 'template'])
+// HTML ignores a self-closing slash on head and other non-void HTML elements.
+// Only these start tags can occur in the real head without implicitly ending it.
+const headTags = new Set('html head base basefont bgsound link meta title noframes style noscript script template'.split(' '))
+const headEndTags = new Set(['head', 'body', 'html', 'br'])
+
+function headWhitespace(raw) {
+  const decoded = raw.replace(/&#(?:[xX]([\da-fA-F]+)|(\d+));?|&(Tab|NewLine);/g, (whole, hex, decimal, namedSpace) => {
+    if (namedSpace) return ' '
+    return [9, 10, 12, 13, 32].includes(hex ? Number.parseInt(hex, 16) : Number(decimal)) ? ' ' : whole
+  })
+  return !/[^\t\n\f\r ]/.test(decoded)
+}
+
+function nextHeadState(state, tag) {
+  if (state === 'after') return state
+  const { name, closing } = tag
+  if (state === 'before') {
+    if (!closing && name === 'head') return tag.attrs.inert === undefined ? 'head' : 'after'
+    // Any other start tag except html creates an implicit head. Once it exists,
+    // a later <head> cannot make that implicit head an explicit one.
+    if ((!closing && name !== 'html') || (closing && headEndTags.has(name))) return 'after'
+    return state
+  }
+  if (state === 'afterHead') {
+    // HTML temporarily processes head metadata against the existing head until
+    // body insertion; a repeated head end tag is ignored rather than closing it.
+    if (closing) return name !== 'head' && headEndTags.has(name) ? 'after' : state
+    return headTags.has(name) ? state : 'after'
+  }
+  if (closing && name === 'head') return 'afterHead'
+  if (closing ? headEndTags.has(name) : !headTags.has(name)) return 'after'
+  return state
+}
 
 function* pageParts(html) {
   const hidden = []
   const commentEnd = /--!?>/g
-  let i = 0
+  let i = 0, headState = 'before', foreignDepth = 0, foreignAmbiguous = false, selectOpen = false
   while (i < html.length) {
     const at = html.indexOf('<', i)
-    if (at !== i && !hidden.length) yield html.slice(i, at < 0 ? html.length : at)
+    if (at !== i && !hidden.length) {
+      const end = at < 0 ? html.length : at
+      const text = html.slice(i, end)
+      // In the HTML head insertion mode, only ASCII whitespace stays in head.
+      if (headState !== 'after' && !headWhitespace(text)) headState = 'after'
+      yield text
+    }
     if (at < 0) break
     if (html.startsWith('<!--', at)) {
+      // HTML also abruptly ends empty comments at <!--> and <!--->.
+      if (html.startsWith('<!-->', at)) { i = at + 5; continue }
+      if (html.startsWith('<!--->', at)) { i = at + 6; continue }
       commentEnd.lastIndex = at + 4
       if (!commentEnd.test(html)) break
       i = commentEnd.lastIndex
@@ -127,30 +284,81 @@ function* pageParts(html) {
       continue
     }
     const tag = tagAt(html, at)
-    if (!tag) { if (!hidden.length) yield '<'; i = at + 1; continue }
+    if (!tag) {
+      // A non-letter after </ starts a bogus comment (or an empty </>), not
+      // text or nested metadata. Quotes do not protect its closing >.
+      if (html.startsWith('</', at)) {
+        const end = html.indexOf('>', at + 2)
+        if (end < 0) break
+        i = end + 1
+        continue
+      }
+      if (!hidden.length) { headState = 'after'; yield '<' }
+      i = at + 1
+      continue
+    }
     if (tag.incomplete) break
     i = tag.end
+    if (foreignDepth && ((!tag.closing && foreignBreakout.has(tag.name)) ||
+      (tag.closing && foreignEndBreakout.has(tag.name)) ||
+      (tag.closing && (tag.name === 'svg' || tag.name === 'math') && hidden.at(-1) !== tag.name))) {
+      yield { unsafe: true }
+      return
+    }
+    if (foreignDepth && !tag.closing && foreignIntegration.has(tag.name)) foreignAmbiguous = true
+    if (!hidden.length) {
+      // Frameset insertion modes ignore metadata and many other ordinary tags;
+      // this scanner cannot safely recover the document tree in those modes.
+      if (!tag.closing && tag.name === 'frameset') { yield { unsafe: true }; return }
+      if (tag.name === 'select') {
+        if (tag.closing) selectOpen = false
+        else if (selectOpen) { yield { unsafe: true }; return }
+        else selectOpen = true // HTML ignores a self-closing slash on select
+      } else if (selectOpen && !(tag.closing ? selectEnds : selectStarts).has(tag.name)) {
+        // A select insertion mode can ignore these tags. Treating one as a
+        // raw-text region or metadata, or letting it close a heading, could
+        // swallow a later gate or spoof a title.
+        yield { unsafe: true }
+        return
+      }
+      headState = nextHeadState(headState, tag)
+    }
     if (tag.name === 'plaintext' && !tag.closing) break
     const end = rawEnd.get(tag.name)
     if (end && !tag.closing) {
       end.lastIndex = i
-      const match = end.exec(html)
+      const match = tag.name === 'script' ? scriptClose(html, i) : end.exec(html)
+      // HTML and foreign tokenizer states differ. An integration point or raw
+      // content containing markup is not safe for this simplified scanner.
+      if (foreignDepth && (!match || (tag.name === 'title' && foreignAmbiguous) || html.indexOf('<', i) !== match.index)) {
+        yield { unsafe: true }
+        return
+      }
       if (!match) break
       const close = tagAt(html, match.index)
       if (close.incomplete) break
       if (tag.name === 'title' && !hidden.length) yield { ...tag, title: html.slice(i, match.index) }
       i = close.end
     } else if (inert.has(tag.name)) {
-      if (tag.closing) { if (hidden.at(-1) === tag.name) hidden.pop() }
-      else if (!tag.selfClosing || tag.name === 'template') hidden.push(tag.name)
-    } else if (!hidden.length) yield tag
+      if (tag.closing) {
+        if (hidden.at(-1) === tag.name) {
+          hidden.pop()
+          if (tag.name !== 'template' && --foreignDepth === 0) foreignAmbiguous = false
+        }
+      } else if (!tag.selfClosing || tag.name === 'template') {
+        hidden.push(tag.name)
+        if (tag.name !== 'template') foreignDepth++
+      }
+    } else if (!hidden.length) yield { ...tag, inHead: headState === 'head', afterHead: headState === 'afterHead' }
   }
 }
 
-/** Extract only static page metadata (or the WeChat article heading) from a fetched HTML prefix. */
-export function extractPageTitle(html, kind) {
-  if (typeof html !== 'string' || !['github', 'wechat', 'web'].includes(kind)) return ''
-  let og = '', document = '', twitter = '', article = '', heading = null
+/** Extract static HTML metadata only; XHTML needs an XML parser and is refused.
+ * The two-argument form treats input as HTML for compatibility. Network callers
+ * must supply the trusted transport's canonical MIME essence as contentType. */
+export function extractPageTitle(html, kind, contentType = 'text/html') {
+  if (typeof html !== 'string' || !['github', 'wechat', 'web'].includes(kind) || contentType !== 'text/html') return ''
+  let og = '', document = '', twitter = '', standard = '', article = '', heading = null, uncertainInert = false
   for (const part of pageParts(html.slice(0, MAX_HTML))) {
     if (typeof part === 'string') {
       if (heading) heading.chunks.push(part)
@@ -159,22 +367,40 @@ export function extractPageTitle(html, kind) {
       else if (kind === 'wechat' && part.length <= 1024 && wechatNotice(plain(part))) return ''
       continue
     }
+    if (part.unsafe) return ''
     const { name, attrs, closing } = part
+    if (!closing && attrs.inert !== undefined) {
+      // A meta is void: its own metadata can be ignored without guessing a tree.
+      if (name === 'meta') continue
+      // HTML may merge root/body attributes retroactively; title is itself a
+      // candidate and a head controls every source inside it. Never trust them.
+      if (name === 'html' || name === 'head' || name === 'body' || name === 'title') return ''
+      // Void elements cannot be ancestors. For other elements we cannot prove
+      // where they end (implicit closes, foster parenting, misnested tags), so
+      // reject any later candidate rather than guessing its inert ancestry.
+      if (!voidElements.has(name)) uncertainInert = true
+    }
     if (!closing && name === 'title') {
+      if (uncertainInert) return ''
       const result = label(part.title, kind)
       if (result.gate) return '' // don't trust stale OG metadata on a sign-in/error page
       document ||= result.text
     } else if (!closing && name === 'meta') {
-      const keys = [attrs.property, attrs.name].map(value => value?.trim().toLowerCase())
-      if (keys.includes('og:title') || keys.includes('twitter:title')) {
-        const result = label(attrs.content ?? '', kind)
+      const keys = [attribute(attrs.property), attribute(attrs.name)].map(value => value?.trim().toLowerCase())
+      const headTitle = part.inHead && keys[1] === 'title'
+      const afterHeadGate = part.afterHead && keys[1] === 'title'
+      if (keys.includes('og:title') || keys.includes('twitter:title') || headTitle || afterHeadGate) {
+        if (uncertainInert) return ''
+        const result = label(attrs.content ?? '', kind, true)
         if (result.gate) return '' // a gate in any recognized title invalidates stale metadata
         if (keys.includes('og:title')) og ||= result.text
         if (keys.includes('twitter:title')) twitter ||= result.text
+        if (headTitle) standard ||= result.text
       }
-    } else if (!closing && name === 'form' && attrs.id === 'challenge-form') return ''
+    } else if (!closing && name === 'form' && attribute(attrs.id) === 'challenge-form') return ''
     else if (name === 'h1' || (kind === 'wechat' && name === 'h2')) {
-      if (!closing) heading = { name, article: kind === 'wechat' && attrs.id?.trim() === 'activity-name', chunks: [] }
+      if (uncertainInert) return ''
+      if (!closing) heading = { name, article: kind === 'wechat' && attribute(attrs.id)?.trim() === 'activity-name', chunks: [] }
       else if (heading?.name === name) {
         const result = label(heading.chunks.join(''), kind)
         if (result.gate) return ''
@@ -186,5 +412,5 @@ export function extractPageTitle(html, kind) {
   // Unmarked headings can be hidden, navigation or login content. This metadata
   // scanner cannot establish visibility or page intent, so only WeChat's explicit
   // article marker is trusted as a heading source.
-  return article || og || document || twitter
+  return article || og || document || twitter || standard
 }

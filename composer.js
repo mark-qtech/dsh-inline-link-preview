@@ -1,13 +1,14 @@
 // Installed as a plain DSH module-loader factory by build-client.js. No editor-private imports.
-export function composer(require, parseLink) {
+export function composer(require, parseLink, createDnsConfigUi) {
   const SOURCE = 'feishu-link-preview' // stable across upgrades for restored drafts
   const SLOT = 'conversation.input.overlay'
   const NS = 'feishuLinkPreview'
+  const DNS_NS = 'linkPreviewDnsConfig'
   const CAPTURE = { capture: true }
 
   async function readTitle(url, signal) {
     const response = await fetch(`/feishu-link-preview?url=${encodeURIComponent(url)}`, {
-      credentials: 'same-origin', headers: { accept: 'application/json' },
+      credentials: 'same-origin', headers: { accept: 'application/json', 'x-dsh-inline-preview': '1' },
       cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
     })
     if (!response.ok) return ''
@@ -94,6 +95,38 @@ export function composer(require, parseLink) {
       },
     }), 'link-preview: paste feedback')
     const t = ctx.locale.bind(NS)
+    ctx.effect(() => ctx.locale.register(DNS_NS, {
+      zh: {
+        summaryDescription: '配置 Cloudflare 备用 DNS（默认关闭）',
+        summaryOn: '上次读取：Cloudflare 备用 DNS 已开启', summaryOff: '上次读取：Cloudflare 备用 DNS 已关闭',
+        disclosure: '默认关闭。开启后，仅当系统 DNS 对该域名的解析结果至少有一个 IPv4、没有 IPv6，且所有 IPv4 均位于 198.18.0.0/15 时，才会向 Cloudflare 查询域名，不含网址路径或查询参数；这可能绕过自定义 DNS。已发送的请求无法撤回，离开页面也不会取消已提交的保存。',
+        loading: '正在读取配置，暂无法确定开关状态。', unavailable: '无法读取配置，暂无法确定开关状态。',
+        currentOn: '上次读取的配置：开启（实际状态可能已变化）。', currentOff: '上次读取的配置：关闭（实际状态可能已变化）。',
+        label: '启用 Cloudflare 备用 DNS', unsaved: '此草稿尚未提交，未由本页面应用。', draftUnconfirmed: '此草稿已提交，但尚未确认最终配置。',
+        readOnly: '配置为只读，不能保存；可以在本页丢弃草稿。', conflict: '上次读取的配置已发生变化；请核对后保留或丢弃草稿。',
+        keepDraft: '核对上次读取并保留草稿', acknowledge: '确认已核对上次读取', discardDraft: '丢弃本地草稿',
+        save: '保存', saving: '正在提交保存…', confirming: '已提交，正在等待配置读取确认…',
+        notConfirmed: '未能确认是否保存；写入可能仍会完成，离开页面不会取消写入。请核对上次读取的配置后再决定是否重新保存。',
+        saved: '已保存，并已读取到对应配置。', stillPending: '先前保存尚未返回，本页暂不允许重试；离开页面不会取消请求。',
+      },
+      en: {
+        summaryDescription: 'Configure Cloudflare fallback DNS (off by default)',
+        summaryOn: 'Last read: Cloudflare fallback DNS on', summaryOff: 'Last read: Cloudflare fallback DNS off',
+        disclosure: 'Off by default. When enabled, the domain name is sent to Cloudflare only if the system DNS answers for that domain include at least one IPv4 address, no IPv6 addresses, and all IPv4 addresses are in 198.18.0.0/15. URL paths and query parameters are not sent. This may bypass custom DNS. Sent requests cannot be recalled, and leaving this page does not cancel a submitted save.',
+        loading: 'Reading the configuration; the setting is not yet known.', unavailable: 'The configuration could not be read; the setting is not known.',
+        currentOn: 'Last read: on (the actual setting may have changed).', currentOff: 'Last read: off (the actual setting may have changed).',
+        label: 'Enable Cloudflare fallback DNS', unsaved: 'This draft has not been submitted or applied by this page.', draftUnconfirmed: 'This draft was submitted, but the final configuration is not confirmed.',
+        readOnly: 'The configuration is read-only and cannot be saved; you can discard the local draft.', conflict: 'The last-read configuration has changed. Review it before keeping or discarding the draft.',
+        keepDraft: 'Review the last-read setting and keep the draft', acknowledge: 'I have reviewed the last-read setting', discardDraft: 'Discard local draft',
+        save: 'Save', saving: 'Submitting the save…', confirming: 'Submitted; waiting for the configuration read to confirm…',
+        notConfirmed: 'The save could not be confirmed. It may still complete, and leaving this page will not cancel it. Review the last-read setting before deciding whether to save again.',
+        saved: 'Saved and confirmed by a subsequent configuration read.', stillPending: 'The previous save has not returned; retries are blocked on this page. Leaving the page will not cancel the request.',
+      },
+    }), 'link-preview: DNS config locale')
+    const { ConfigSlot } = createDnsConfigUi(require)
+    ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+      name: 'plugins.row.config', key: 'dsh-inline-link-preview#inline-link-preview', locale: DNS_NS,
+    }, ConfigSlot))
     ctx.effect(() => ctx.get('inputTriggers').registerSource(source), 'link-preview: native reference codec')
 
     function PasteScope({ sessionId, inputActions }) {

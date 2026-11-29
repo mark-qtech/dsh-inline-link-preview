@@ -1,7 +1,7 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.5.0-beta.2",
-  "description": "Preview a pasted link as an inline title in the DeepSeek Harness composer. Supports Feishu/Lark, GitHub, npm, WeChat articles and public webpages; copy or send the URL.",
+  "version": "0.5.0-beta.3",
+  "description": "Preview a pasted link as an inline title in the DeepSeek Harness composer. Supports Feishu/Lark, GitHub, npm, YouTube, Bilibili, WeChat articles and public webpages; copy or send the URL.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",
   "repository": {
@@ -17,6 +17,9 @@
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.5 <0.2.3-0"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
@@ -35,8 +38,11 @@
   },
   "files": [
     "index.js",
+    "feishu-process.js",
     "link-policy.js",
     "npm-adapter.js",
+    "video-adapter.js",
+    "config-ui.js",
     "title.js",
     "public-fetch.js",
     "composer.js",

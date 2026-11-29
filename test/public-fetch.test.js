@@ -10,6 +10,14 @@ import { createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } f
 const page = 'https://news.example.com/story', ipv4 = '93.184.216.34', ipv6 = '2606:4700:4700::1111'
 const rejected = promise => assert.rejects(promise, { name: 'Error', message: 'public HTML unavailable' })
 const htmlHeaders = { 'content-type': 'text/html; charset=utf-8' }
+const userAgent = 'dsh-inline-link-preview/0.5 (+https://github.com/mark-qtech/dsh-inline-link-preview)'
+const legacyCharsets = [
+  { name: 'Shift_JIS', mime: 'Shift_JIS', meta: 'x-sjis', bytes: [0x82, 0xa0], text: 'あ', bad: [0x82, 0x20] },
+  { name: 'Big5', mime: 'BIG5', meta: 'cn-big5', bytes: [0xa4, 0xa4], text: '中', bad: [0xa4, 0x20] },
+  { name: 'EUC-KR', mime: 'euc-kr', meta: 'ks_c_5601-1987', bytes: [0xb0, 0xa1], text: '가', bad: [0xb0, 0x20] },
+  { name: 'Windows-1251', mime: 'windows-1251', meta: 'cp1251', bytes: [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2], text: 'Привет' },
+]
+const htmlBytes = (start, bytes) => Buffer.concat([Buffer.from(start), Buffer.from(bytes), Buffer.from('</title></html>')])
 
 // Replace BOTH DNS families and BOTH transports. No test starts a listener, resolves a name or opens a socket.
 function network(t, replies = [], answers = (_host, family) => family === 4 ? [ipv4] : []) {
@@ -32,11 +40,16 @@ function network(t, replies = [], answers = (_host, family) => family === 4 ? [i
         req.destroyed = true
         if (error) req.emit('error', error)
         call.res?.destroy()
+        socket.destroyed = true
+        const closeSocket = () => { socket.closed = true; socket.emit('close') }
+        if (reply?.socketCloseGate) reply.socketCloseGate.promise.then(closeSocket, closeSocket)
+        else closeSocket()
+        req.closed = true
         req.emit('close')
         return req
       }
-      socket.destroy = () => req.destroy()
-      options.signal.addEventListener('abort', () => req.destroy(), { once: true })
+      socket.destroy = () => { req.destroy(); return socket }
+      if (!reply?.ignoreAbort) options.signal.addEventListener('abort', () => req.destroy(), { once: true })
       queueMicrotask(() => {
         if (req.destroyed) return
         req.emit('socket', socket)
@@ -44,13 +57,18 @@ function network(t, replies = [], answers = (_host, family) => family === 4 ? [i
         for (const data of reply.wire ?? []) socket.emit('data', data)
         if (req.destroyed) return
         if (reply.upgrade) return req.emit('upgrade', {}, socket)
-        const res = call.res = reply.body instanceof Readable ? reply.body : Readable.from([Buffer.from(reply.body ?? '<html>ok</html>')])
-        res.statusCode = reply.status ?? 200
-        res.headersDistinct = Object.fromEntries(Object.entries(reply.headers ?? htmlHeaders)
-          .map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
-        res.once('close', () => req.destroy())
-        respond(res)
-        reply.opened?.()
+        const deliver = () => {
+          if (req.destroyed) return
+          const res = call.res = reply.body instanceof Readable ? reply.body : Readable.from([Buffer.from(reply.body ?? '<html>ok</html>')])
+          res.statusCode = reply.status ?? 200
+          res.headersDistinct = Object.fromEntries(Object.entries(reply.headers ?? htmlHeaders)
+            .map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
+          res.once('close', () => req.destroy())
+          respond(res)
+          reply.opened?.()
+        }
+        if (reply.responseGate) reply.responseGate.promise.then(deliver)
+        else deliver()
       })
       return req
     })
@@ -85,6 +103,71 @@ test('initial lexical and caller refusals fail before even DNS; only a synchrono
   assert.deepEqual(calls.http, [])
 })
 
+test('async and adversarial policy results deny access without unhandled rejections or repeated execution', async t => {
+  const calls = network(t), unhandled = [], counts = { policies: 0, getter: 0, then: 0, poisoned: 0, receiver: 0 }
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+  const self = { get then() {
+    counts.getter++
+    return function (resolve, reject) {
+      counts.then++
+      if (this === self) counts.receiver++
+      resolve(self); reject(Error('ignored second settlement'))
+      throw Error('private thenable exception')
+    }
+  } }
+  const throwingGetter = { get then() { counts.getter++; throw Error('private getter exception') } }
+  const nonCallableThen = { get then() { counts.getter++; return Promise.reject(Error('private non-callable then')) } }
+  const throwingThen = { then() { counts.then++; throw Error('private then exception') } }
+  const asyncThrowingThen = { async then() { counts.then++; throw Error('private async then exception') } }
+  const returnRejected = { then() { counts.then++; return Promise.reject(Error('private returned rejection')) } }
+  const resolveRejected = { then(resolve, reject) {
+    counts.then++
+    resolve(Promise.reject(Error('private resolved rejection')))
+    reject(Promise.reject(Error('private rejected rejection')))
+  } }
+  const policies = [
+    async () => true,
+    async () => { throw Error('private async rejection') },
+    () => { throw Error('private synchronous exception') },
+    () => self,
+    () => throwingGetter,
+    () => nonCallableThen,
+    () => throwingThen,
+    () => asyncThrowingThen,
+    () => returnRejected,
+    () => resolveRejected,
+    () => {
+      const value = Promise.reject(Error('private native rejection'))
+      Object.defineProperty(value, 'then', { get() { counts.poisoned++; throw Error('private overridden then') } })
+      return value
+    },
+  ]
+  for (const policy of policies) {
+    await rejected(readPublicHtml(page, { allowUrl(url) { counts.policies++; return policy(url) } }))
+  }
+  await new Promise(setImmediate)
+  assert.deepEqual(unhandled, [])
+  assert.deepEqual(counts, { policies: policies.length, getter: 3, then: 5, poisoned: 0, receiver: 1 })
+  assert.deepEqual(calls.dns, [])
+  assert.deepEqual(calls.http, [])
+})
+
+test('an async policy rejection at redirect is consumed and never starts the next hop', async t => {
+  const calls = network(t, [{ status: 302, headers: { location: 'https://other.org/secret' } }])
+  let policies = 0
+  await rejected(readPublicHtml(page, { allowUrl() {
+    policies++
+    if (policies === 1) return true
+    return Promise.reject(Error('private redirect policy error'))
+  } }))
+  await new Promise(setImmediate)
+  assert.equal(policies, 2)
+  assert.equal(calls.dns.length, 2)
+  assert.equal(calls.http.length, 1)
+})
+
 test('each hop validates both families; literal socket target is pinned and original Host/TLS identity preserved', async t => {
   const calls = network(t, [
     { status: 302, headers: { location: `${page}?n=2#view`, 'set-cookie': 'test-value=ignore' } },
@@ -107,7 +190,7 @@ test('each hop validates both families; literal socket target is pinned and orig
   ])
   for (const [i, { options, res }] of calls.http.entries()) {
     assert.equal(options.agent, false)
-    assert.deepEqual(options.headers, { Host: i ? 'news.example.com' : 'example.net', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity' })
+    assert.deepEqual(options.headers, { Host: i ? 'news.example.com' : 'example.net', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity', 'User-Agent': userAgent })
     assert.equal(options.maxHeaderSize, 16 * 1024)
     assert.ok(res.destroyed)
   }
@@ -185,6 +268,283 @@ test('accept HTML or XHTML with supported text encodings, including GBK', async 
   assert.equal((await readPublicHtml(page)).contentType, 'application/xhtml+xml')
 })
 
+test('declared legacy encodings and their aliases decode through MIME and both meta forms', async t => {
+  const cases = legacyCharsets.flatMap(charset => [
+    { charset, headers: { 'content-type': `Text/HTML; CHARSET="${charset.mime}"` }, meta: '' },
+    { charset, headers: { 'content-type': 'text/html' }, meta: `<META CHARSET = '${charset.meta}'>` },
+    { charset, headers: { 'content-type': 'text/html' }, meta: `<meta charset=${charset.meta}>` },
+    { charset, headers: { 'content-type': 'text/html' }, meta: `<meta charset=" ${charset.meta} ">` },
+    { charset, headers: { 'content-type': 'text/html' }, meta: `<meta content="text/html;charset = ${charset.meta}" http-equiv=Content-Type>` },
+    { charset, headers: { 'content-type': 'text/html' }, meta: `<meta http-equiv='content-type' content="text/html; charset='${charset.meta}'">` },
+  ])
+  network(t, cases.map(({ charset, headers, meta }) => ({ headers, body: htmlBytes(`<html><head>${meta}</head><title>`, charset.bytes) })))
+  for (const { charset, meta } of cases) {
+    const result = await readPublicHtml(page)
+    assert.equal(result.html, `<html><head>${meta}</head><title>${charset.text}</title></html>`, `${charset.name}: ${meta || 'Content-Type'}`)
+    assert.equal(result.contentType, 'text/html')
+  }
+})
+
+test('legacy charset sniffing remains available in XHTML after a self-closing script', async t => {
+  const charset = legacyCharsets[0]
+  const start = '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script/><meta charset="x-sjis"/></head><title>'
+  network(t, [{ headers: { 'content-type': 'application/xhtml+xml' }, body: htmlBytes(start, charset.bytes) }])
+  const result = await readPublicHtml(page)
+  assert.equal(result.contentType, 'application/xhtml+xml')
+  assert.equal(result.html, `${start}${charset.text}</title></html>`)
+})
+
+test('MIME charset takes precedence over a conflicting or unsupported meta declaration', async t => {
+  const russian = legacyCharsets[3], japanese = legacyCharsets[0]
+  network(t, [
+    { headers: { 'content-type': 'text/html; charset=windows-1251' }, body: htmlBytes('<html><meta charset=utf-16><title>', russian.bytes) },
+    { headers: { 'content-type': 'text/html; charset=utf-8' }, body: htmlBytes('<html><meta charset=shift_jis><title>', japanese.bytes) },
+    { headers: { 'content-type': 'text/html; charset=utf-16' }, body: htmlBytes('<html><meta charset=windows-1251><title>', russian.bytes) },
+  ])
+  assert.match((await readPublicHtml(page)).html, /Привет/)
+  await rejected(readPublicHtml(page))
+  await rejected(readPublicHtml(page))
+})
+
+test('illegal and incomplete multibyte sequences remain fatal for legacy HTML', async t => {
+  const multibyte = legacyCharsets.filter(charset => charset.bad)
+  const cases = multibyte.flatMap(charset => [
+    { headers: { 'content-type': `text/html; charset=${charset.mime}` }, body: htmlBytes('<html><title>', charset.bad) },
+    { headers: { 'content-type': 'text/html' }, body: Buffer.concat([Buffer.from(`<html><meta charset=${charset.meta}><title>`), Buffer.from([charset.bytes[0]])]) },
+    { headers: { 'content-type': `text/html; charset=${charset.mime}` }, body: Buffer.concat([Buffer.from('<html>'), Buffer.from(charset.bad), Buffer.alloc(128 * 1024, 0x61)]) },
+  ])
+  // Single-byte encodings have no incomplete multibyte sequence; forbidden controls remain rejected.
+  cases.push(...[0x00, 0x98].map(byte => ({ headers: { 'content-type': 'text/html; charset=windows-1251' }, body: htmlBytes('<html><title>', [byte]) })))
+  const calls = network(t, cases.slice())
+  for (const _case of cases) await rejected(readPublicHtml(page))
+  assert.ok(calls.http.every(({ res }) => res.destroyed))
+})
+
+test('unsupported and deceptive meta declarations do not authorize a legacy decoder', async t => {
+  const japanese = legacyCharsets[0]
+  const unsupported = ['utf-16', 'utf-16le', 'utf-16be', 'iso-8859-2', 'iso-2022-jp', 'shift_jis+unsupported', 'big5;unsupported', 'windows-1251;utf-8']
+  const cases = unsupported.map(label => ({
+    headers: { 'content-type': 'text/html' }, body: `<html><meta charset="${label}"><title>ASCII only</title>`,
+  }))
+  cases.push(...[
+    '<html><meta data-charset=shift_jis><title>',
+    '<html><meta name=description content="charset=shift_jis"><title>',
+    '<html><!-- <meta charset=shift_jis> --><title>',
+    '<html><script>let s = "<meta charset=shift_jis>"</script><title>',
+    '<html><style>/* <meta charset=shift_jis> */</style><title>',
+    '<html><title><meta charset=shift_jis></title><title>',
+  ].map(start => ({ headers: { 'content-type': 'text/html' }, body: htmlBytes(start, japanese.bytes) })))
+  const calls = network(t, cases.slice())
+  for (const _case of cases) await rejected(readPublicHtml(page))
+  assert.ok(calls.http.every(({ res }) => res.destroyed))
+})
+
+test('hidden meta charset ambiguity fails closed unless HTTP supplies the charset', async t => {
+  const hidden = [
+    '<html><script>let sample="<meta charset=windows-1251>"</script><title>Café</title>',
+    '<html><script>const s="<META content=\'text/html;charset=windows-1251\' http-equiv=content-type>"</script><title>Café</title>',
+    '<html><script><meta content="text/html;xcharset=windows-1251" http-equiv=content-type></script><title>Café</title>',
+    '<html><script><meta charset=windows-1251 <foo></script><title>Café</title>',
+    '<html><script><meta charset="" charset=windows-1251></script><title>Café</title>',
+    '<html><script><meta charset="" http-equiv=content-type content=text/html;charset=windows-1251></script><title>Café</title>',
+    '<html><script><div x=foo"><meta charset=windows-1251></div></script><title>Café</title>',
+    '<html><style>/* <meta charset=windows-1251> */</style><title>Café</title>',
+    '<html><title><meta charset=windows-1251></title><title>Café</title>',
+    '<html><textarea><meta charset=windows-1251></textarea><title>Café</title>',
+    '<html><xmp><meta charset=windows-1251></xmp><title>Café</title>',
+    '<html><iframe><meta charset=windows-1251></iframe><title>Café</title>',
+    '<html><noembed><meta charset=windows-1251></noembed><title>Café</title>',
+    '<html><noframes><meta charset=windows-1251></noframes><title>Café</title>',
+    '<html><noscript><meta charset=windows-1251></noscript><title>Café</title>',
+    '<html><template><meta charset=windows-1251></template><title>Café</title>',
+    '<html><template><template>nested</template><meta charset=windows-1251></template><title>Café</title>',
+    '<html><template><script>"</template>"</script><meta charset=windows-1251></template><title>Café</title>',
+    '<html><plaintext><meta charset=windows-1251><title>Café</title>',
+  ]
+  const safe = [
+    '<html><script>const text="hello"</script><title>Café</title>',
+    '<html><script>const sample="<meta name=description content=hello>"</script><title>Café</title>',
+    '<html><script>const sample="<meta data-charset=windows-1251>"</script><title>Café</title>',
+    '<html><noscript><meta name=description content=hello></noscript><title>Café</title>',
+    '<html><template><template>hello</template></template><meta charset=utf-8><title>Café</title>',
+    '<html><template><script>"</template>"</script></template><meta charset=utf-8><title>Café</title>',
+    '<html><script>const sample="<meta name=description content=charset=windows-1251>"</script><title>Café</title>',
+    '<html><script>const sample="<meta http-equiv=refresh content=charset=windows-1251>"</script><title>Café</title>',
+    '<html><script>const sample="<div data-x=\'<meta charset=windows-1251>\'>"</script><title>Café</title>',
+    '<html><script><!-- <meta charset=windows-1251> --></script><title>Café</title>',
+    '<html><!-- <meta charset=windows-1251> --><title>Café</title>',
+    '<html><meta charset=utf-8><script>"<meta charset=windows-1251>"</script><title>Café</title>',
+  ]
+  const charset = legacyCharsets[0]
+  const explicitStart = '<html><script>"<meta charset=utf-16>"</script><title>'
+  const replies = [
+    ...hidden.map(body => ({ headers: { 'content-type': 'text/html' }, body })),
+    ...safe.map(body => ({ headers: { 'content-type': 'text/html' }, body })),
+    { headers: { 'content-type': 'text/html; charset=utf-8' }, body: hidden[0] },
+    { headers: { 'content-type': 'text/html; charset=shift_jis' }, body: htmlBytes(explicitStart, charset.bytes) },
+  ]
+  network(t, replies)
+  for (const _body of hidden) await rejected(readPublicHtml(page))
+  for (const body of safe) assert.equal((await readPublicHtml(page)).html, body)
+  assert.equal((await readPublicHtml(page)).html, hidden[0])
+  assert.equal((await readPublicHtml(page)).html, `${explicitStart}${charset.text}</title></html>`)
+})
+
+test('hidden charset ambiguity is constrained to the first 1,024 bytes, including partial tags', async t => {
+  const start = '<html><script>', hidden = '<meta charset=windows-1251>', suffix = '</script><title>Café</title>'
+  const at = offset => start + 'x'.repeat(offset - start.length) + hidden + suffix
+  const outside = at(1024), partialName = at(1024 - '<meta '.length), partialValue = at(1024 - '<meta charset=windows-1251'.length)
+  const quoted = start + 'x'.repeat(1024 - start.length - '<meta charset="windows-1251'.length) + '<meta charset="windows-1251' + suffix
+  network(t, [outside, partialName, partialValue, quoted].map(body => ({ headers: { 'content-type': 'text/html' }, body })))
+  assert.equal((await readPublicHtml(page)).html, outside)
+  assert.equal((await readPublicHtml(page)).html, partialName)
+  await rejected(readPublicHtml(page))
+  await rejected(readPublicHtml(page))
+})
+
+test('script comments crossing a close fail closed only when they cover a following charset', async t => {
+  const cross = '<html><script><!--</script><meta charset=windows-1251><title>Café</title>'
+  const none = '<html><script><!--</script><meta name=description content=hello><title>Café</title>'
+  const ended = '<html><script><!--</script>--><meta charset=utf-8><title>Café</title>'
+  const normal = '<html><script>let n=1</script><meta charset=utf-8><title>Café</title>'
+  const prefix = '<html><script><!--</script>'
+  const beyond = prefix + 'x'.repeat(1024 - prefix.length) + '<meta charset=windows-1251><title>Café</title>'
+  const charset = legacyCharsets[0]
+  const legacy = htmlBytes('<html><script><!--</script><meta charset=x-sjis><title>', charset.bytes)
+  const replies = [
+    { body: cross }, { body: none }, { body: ended }, { body: normal }, { body: cross, headers: htmlHeaders }, { body: legacy }, { body: beyond },
+  ].map(reply => ({ headers: { 'content-type': 'text/html' }, ...reply }))
+  network(t, replies)
+  await rejected(readPublicHtml(page))
+  assert.equal((await readPublicHtml(page)).html, none)
+  assert.equal((await readPublicHtml(page)).html, ended)
+  assert.equal((await readPublicHtml(page)).html, normal)
+  assert.equal((await readPublicHtml(page)).html, cross)
+  await rejected(readPublicHtml(page))
+  assert.equal((await readPublicHtml(page)).html, beyond)
+})
+
+test('charset declarations after a raw-text element are still detected', async t => {
+  const charset = legacyCharsets[0]
+  const start = '<html><script>let s = "<meta name=viewport>"</script><meta charset=x-sjis><title>'
+  network(t, [{ headers: { 'content-type': 'text/html' }, body: htmlBytes(start, charset.bytes) }])
+  assert.equal((await readPublicHtml(page)).html, `${start}${charset.text}</title></html>`)
+})
+
+test('script states reject raw-prescan-visible charset and ignore comment-hidden declarations', async t => {
+  const fragments = [
+    ['<script>let text="<meta charset=windows-1251>"</script>', true],
+    ['<script><!-- <meta charset=windows-1251></script>', false, true],
+    ['<script><!--><meta charset=windows-1251></script>', false, true],
+    ['<script><!---><meta charset=windows-1251></script>', false, true],
+    ['<script><!--<script></script><meta charset=windows-1251>--></script>', false],
+    ['<SCRIPT><!--<ScRiPt type=x></sCrIpT ><meta charset=windows-1251>--></ScRiPt>', false],
+    ['<script><!--<script>--><meta charset=windows-1251></script>', true],
+    ['<script>text</script data="<meta charset=windows-1251>">', false],
+  ]
+  const charset = legacyCharsets[0]
+  const cases = fragments.flatMap(([fragment, ambiguous, crossingComment]) => {
+    const utf8 = `<html>${fragment}<title>Café</title></html>`
+    const start = `<html>${fragment}<meta charset=x-sjis><title>`
+    return [
+      { body: utf8, expected: ambiguous ? null : utf8 },
+      { body: htmlBytes(start, charset.bytes), expected: ambiguous || crossingComment ? null : `${start}${charset.text}</title></html>` },
+    ]
+  })
+  network(t, cases.map(({ body }) => ({ headers: { 'content-type': 'text/html' }, body })))
+  for (const { expected } of cases) {
+    if (expected === null) await rejected(readPublicHtml(page))
+    else assert.equal((await readPublicHtml(page)).html, expected)
+  }
+})
+
+test('XHTML script CDATA and comments do not expose fake charset declarations', async t => {
+  const charset = legacyCharsets[0]
+  const fragments = [
+    '<script><![CDATA[const x="</script><meta charset=windows-1251>"]]></script>',
+    '<script><!-- </script><meta charset=windows-1251> --></script>',
+  ]
+  const cases = fragments.flatMap(fragment => {
+    const utf8 = `<?xml version="1.0"?><html>${fragment}<title>Café</title></html>`
+    const start = `<?xml version="1.0"?><html>${fragment}<meta charset="x-sjis"/><title>`
+    return [
+      { body: utf8, expected: utf8 },
+      { body: htmlBytes(start, charset.bytes), expected: `${start}${charset.text}</title></html>` },
+    ]
+  })
+  const unclosed = '<?xml version="1.0"?><html><script><![CDATA[</script><meta charset=windows-1251>Café'
+  cases.push({ body: unclosed, expected: unclosed })
+  network(t, cases.map(({ body }) => ({ headers: { 'content-type': 'application/xhtml+xml' }, body })))
+  for (const { expected } of cases) assert.equal((await readPublicHtml(page)).html, expected)
+})
+
+test('incomplete script endings cannot supply a charset or scan past the sniff limit', async t => {
+  const charset = legacyCharsets[0]
+  const unclosed = '<html><script><!--<script></script><meta charset=windows-1251><title>Café</title>'
+  const incompleteTag = '<html><script>text</script data="<meta charset=windows-1251><title>Café</title>'
+  const unclosedLegacy = htmlBytes('<html><script><!--<script></script><meta charset=windows-1251><title>', charset.bytes)
+  const incompleteLegacy = htmlBytes('<html><script>text</script data="<meta charset=windows-1251><title>', charset.bytes)
+  const partial = '<html><script><!--<script></script><meta charset=windows-1251>'
+  const beyondLimit = htmlBytes(partial + 'x'.repeat(1024 - partial.length) + '--></script><meta charset=x-sjis><title>', charset.bytes)
+  network(t, [unclosed, incompleteTag, unclosedLegacy, incompleteLegacy, beyondLimit]
+    .map(body => ({ headers: { 'content-type': 'text/html' }, body })))
+  assert.equal((await readPublicHtml(page)).html, unclosed)
+  assert.equal((await readPublicHtml(page)).html, incompleteTag)
+  for (let i = 0; i < 3; i++) await rejected(readPublicHtml(page))
+})
+
+test('capped prefixes preserve complete legacy characters when their final multibyte character is split', async t => {
+  const bytes = 128 * 1024, multibyte = legacyCharsets.filter(charset => charset.bad)
+  const bodies = multibyte.map(charset => {
+    const body = new PassThrough()
+    body.write(Buffer.concat([Buffer.from('<html>'), Buffer.alloc(bytes - 7, 0x61), Buffer.from(charset.bytes), Buffer.from('more')]))
+    return { charset, body, headers: { 'content-type': `text/html; charset=${charset.mime}` } }
+  })
+  network(t, bodies.slice())
+  for (const { charset, body } of bodies) {
+    assert.equal((await readPublicHtml(page)).html, '<html>' + 'a'.repeat(bytes - 7), charset.name)
+    assert.ok(body.destroyed)
+  }
+})
+
+test('legacy charset declarations do not weaken MIME, wire, or control-byte checks', async t => {
+  const japanese = legacyCharsets[0], body = htmlBytes('<html><title>', japanese.bytes), wire = Buffer.alloc(64 * 1024)
+  const replies = [
+    { headers: { 'content-type': 'text/plain; charset=shift_jis' }, body },
+    { headers: { 'content-type': ['text/html; charset=shift_jis', 'text/plain'] }, body },
+    { headers: { 'content-type': 'text/html; charset=shift_jis', 'content-encoding': 'gzip' }, body },
+    { headers: { 'content-type': 'text/html; charset=shift_jis', 'content-disposition': 'attachment' }, body },
+    { headers: { 'content-type': 'text/html; charset=shift_jis' }, body: htmlBytes('<html><title>', [0x00]) },
+    { headers: { 'content-type': 'text/html; charset=shift_jis' }, body, wire: Array(9).fill(wire) },
+  ]
+  const n = replies.length, calls = network(t, replies)
+  for (let i = 0; i < n; i++) await rejected(readPublicHtml(page))
+  assert.equal(calls.http.length, n)
+  assert.ok(calls.http.every(({ req }) => req.destroyed))
+})
+
+test('a stalled legacy-charset response still shares the total deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const opened = Promise.withResolvers(), body = new PassThrough()
+  body.write('<html>')
+  const calls = network(t, [{ headers: { 'content-type': 'text/html; charset=shift_jis' }, body, opened: opened.resolve }])
+  const done = rejected(readPublicHtml(page))
+  await opened.promise
+  t.mock.timers.tick(6000)
+  await done
+  assert.ok(body.destroyed)
+  assert.ok(calls.http[0].req.destroyed)
+  assert.equal(calls.cancelled, 1)
+})
+
+test('a mixed public/private DNS answer prevents a legacy page connection', async t => {
+  const charset = legacyCharsets[0], body = htmlBytes('<html><title>', charset.bytes)
+  const calls = network(t, [{ headers: { 'content-type': `text/html; charset=${charset.mime}` }, body }],
+    (_host, family) => family === 4 ? [ipv4, '10.0.0.1'] : [])
+  await rejected(readPublicHtml(page))
+  assert.deepEqual(calls.http, [])
+})
+
 test('unknown/missing types, binary content, unsupported charset/coding, duplicate headers, attachments and non-200s are refused', async t => {
   const replies = [ {}, { 'content-type': 'application/octet-stream' }, { 'content-type': 'text/plain' },
     { 'content-type': 'application/json' }, { 'content-type': 'image/svg+xml' },
@@ -249,15 +609,122 @@ test('an exact-limit final response is accepted but cannot fund another attempt'
   assert.equal(calls.http.length, 1)
 })
 
-test('the total deadline cancels unresolved DNS; late DNS completion cannot start a request', async t => {
+test('the deadline cancels DNS promptly but retains the operation until DNS actually settles', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const slow = Promise.withResolvers(), calls = network(t, [], (_host, family) => family === 4 ? slow.promise : [])
-  const done = rejected(readPublicHtml(page))
+  let settled = false
+  const done = rejected(readPublicHtml(page)).then(() => { settled = true })
   t.mock.timers.tick(6000)
-  await done
+  await new Promise(setImmediate)
   assert.equal(calls.cancelled, 1)
-  slow.resolve([ipv4]); await new Promise(setImmediate)
+  assert.equal(settled, false)
+  slow.resolve([ipv4]); await done
   assert.deepEqual(calls.http, [])
+})
+
+test('a failed DNS family cancels and waits for its pending sibling without unhandled rejections', async t => {
+  const slow = Promise.withResolvers(), unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+  const calls = network(t, [], (_host, family) => {
+    if (family === 4) throw Error('private DNS error')
+    return slow.promise
+  })
+  let settled = false
+  const operation = readPublicHtml(page)
+  operation.then(() => { settled = true }, () => { settled = true })
+  await new Promise(setImmediate)
+  assert.equal(calls.cancelled, 1)
+  assert.equal(settled, false)
+  assert.deepEqual(calls.http, [])
+  slow.reject(Error('late private DNS error'))
+  await rejected(operation)
+  await new Promise(setImmediate)
+  assert.deepEqual(unhandled, [])
+})
+
+test('success and deadline wait for the underlying socket close, not just request close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const successGate = Promise.withResolvers(), deadlineGate = Promise.withResolvers()
+  const calls = network(t, [{ socketCloseGate: successGate }, { socketCloseGate: deadlineGate }])
+  let firstSettled = false
+  const first = readPublicHtml(page)
+  first.then(() => { firstSettled = true }, () => { firstSettled = true })
+  await new Promise(setImmediate)
+  assert.equal(calls.http[0].req.closed, true)
+  assert.equal(calls.http[0].socket.destroyed, true)
+  assert.equal(calls.http[0].socket.closed, undefined)
+  assert.equal(firstSettled, false)
+  successGate.resolve()
+  assert.match((await first).html, /ok/)
+
+  let secondSettled = false
+  const second = readPublicHtml(page)
+  second.then(() => { secondSettled = true }, () => { secondSettled = true })
+  await new Promise(setImmediate)
+  assert.equal(calls.http[1].req.closed, true)
+  assert.equal(secondSettled, false)
+  t.mock.timers.tick(6000)
+  await new Promise(setImmediate)
+  assert.equal(secondSettled, false)
+  deadlineGate.resolve()
+  await rejected(second)
+})
+
+test('a refused response waits for delayed response destruction after its socket closes', async t => {
+  const gate = Promise.withResolvers(), destroying = Promise.withResolvers()
+  const body = new Readable({
+    read() {},
+    destroy(error, callback) { destroying.resolve(); gate.promise.then(() => callback(error), callback) },
+  })
+  const calls = network(t, [{ status: 404, body }])
+  let settled = false
+  const operation = readPublicHtml(page)
+  operation.then(() => { settled = true }, () => { settled = true })
+  await destroying.promise
+  await new Promise(setImmediate)
+  assert.equal(calls.http[0].req.closed, true)
+  assert.equal(calls.http[0].socket.closed, true)
+  assert.equal(body.destroyed, true)
+  assert.equal(settled, false)
+  gate.resolve()
+  await rejected(operation)
+})
+
+test('caller abort during socket teardown cannot release the slot or return success', async t => {
+  const gate = Promise.withResolvers(), control = new AbortController()
+  const calls = network(t, [{ socketCloseGate: gate }])
+  let settled = false
+  const operation = readPublicHtml(page, { signal: control.signal })
+  operation.then(() => { settled = true }, () => { settled = true })
+  await new Promise(setImmediate)
+  assert.equal(calls.http[0].req.closed, true)
+  assert.equal(settled, false)
+  control.abort()
+  await new Promise(setImmediate)
+  assert.equal(settled, false)
+  gate.resolve()
+  await rejected(operation)
+})
+
+test('a response arriving after cancellation is destroyed without reading its body', async t => {
+  const gate = Promise.withResolvers(), control = new AbortController()
+  let reads = 0, settled = false
+  const body = new Readable({ read() { reads++; this.push('<html>late</html>'); this.push(null) } })
+  const calls = network(t, [{ body, responseGate: gate, ignoreAbort: true }])
+  const operation = readPublicHtml(page, { signal: control.signal })
+  operation.then(() => { settled = true }, () => { settled = true })
+  await new Promise(setImmediate)
+  assert.equal(calls.http.length, 1)
+  control.abort()
+  await new Promise(setImmediate)
+  assert.equal(calls.cancelled, 1)
+  assert.equal(settled, false)
+  gate.resolve()
+  await rejected(operation)
+  assert.equal(reads, 0)
+  assert.ok(body.destroyed && calls.http[0].req.destroyed && calls.http[0].socket.closed)
 })
 
 test('slow DNS and a stalled response share one deadline, including across a redirect', async t => {
@@ -313,6 +780,7 @@ test('opted-in fake-IP DNS fallback sends only the hostname to a fixed pinned DN
     assert.equal(options.servername, 'cloudflare-dns.com')
     assert.equal(options.rejectUnauthorized, true)
     assert.deepEqual(options.headers, { Host: 'cloudflare-dns.com', Accept: 'application/dns-json', 'Accept-Encoding': 'identity' })
+    assert.equal(options.headers['User-Agent'], undefined)
     const request = new URL(options.path, 'https://cloudflare-dns.com')
     assert.equal(request.pathname, '/dns-query')
     assert.equal(request.searchParams.get('name'), 'news.example.com')
@@ -324,6 +792,7 @@ test('opted-in fake-IP DNS fallback sends only the hostname to a fixed pinned DN
   assert.equal(target.hostname, ipv4)
   assert.equal(target.servername, 'news.example.com')
   assert.equal(target.path, '/story?article=example')
+  assert.deepEqual(target.headers, { Host: 'news.example.com', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity', 'User-Agent': userAgent })
 })
 
 test('a normal system DNS answer does not contact the public DNS fallback', async t => {
@@ -379,15 +848,44 @@ test('fallback DNS refuses redirects, status failures, bad encodings, duplicate 
   assert.ok(calls.http.every(({ options }) => options.hostname === '1.1.1.1'))
 })
 
-test('caller cancellation stops pending DNS before a connection can be made', async t => {
+test('caller cancellation stops pending DNS before a connection and waits for its termination', async t => {
   const slow = Promise.withResolvers(), control = new AbortController()
   const calls = network(t, [], (_host, family) => family === 4 ? slow.promise : [])
-  const done = rejected(readPublicJson(page, { signal: control.signal }))
+  let settled = false
+  const done = rejected(readPublicJson(page, { signal: control.signal })).then(() => { settled = true })
   control.abort()
-  await done
-  slow.resolve([ipv4]); await new Promise(setImmediate)
-  assert.equal(calls.http.length, 0)
+  await new Promise(setImmediate)
   assert.equal(calls.cancelled, 1)
+  assert.equal(settled, false)
+  slow.resolve([ipv4]); await done
+  assert.equal(calls.http.length, 0)
+})
+
+test('a failed DoH branch aborts its sibling and waits for delayed stream termination', async t => {
+  const opened4 = Promise.withResolvers(), opened6 = Promise.withResolvers(), destroying = Promise.withResolvers(), gate = Promise.withResolvers()
+  const first = new PassThrough()
+  const second = new Readable({
+    read() {},
+    destroy(error, callback) { destroying.resolve(); gate.promise.then(() => callback(error), callback) },
+  })
+  const calls = network(t, [
+    { body: first, headers: { 'content-type': 'application/dns-json' }, opened: opened4.resolve },
+    { body: second, headers: { 'content-type': 'application/dns-json' }, opened: opened6.resolve },
+  ], fakeAnswers)
+  let settled = false
+  const operation = readPublicHtml(page, { publicDnsFallback: true })
+  operation.then(() => { settled = true }, () => { settled = true })
+  await Promise.all([opened4.promise, opened6.promise])
+  first.end('{')
+  await destroying.promise
+  await new Promise(setImmediate)
+  assert.equal(calls.cancelled, 1)
+  assert.equal(settled, false)
+  assert.equal(calls.http.length, 2)
+  assert.ok(calls.http.every(({ req }) => req.destroyed))
+  gate.resolve()
+  await rejected(operation)
+  await new Promise(setImmediate)
 })
 
 test('fallback DNS queries share the total deadline and stalled requests are aborted', async t => {
@@ -425,7 +923,7 @@ test('bounded JSON requires HTTPS, exact JSON type and no redirects', async t =>
     { headers: { 'content-type': 'application/json' }, body: Buffer.from([0xff]) },
   ])
   assert.deepEqual(await readPublicJson(page), { name: 'ok' })
-  assert.equal(calls.http[0].options.headers.Accept, 'application/json')
+  assert.deepEqual(calls.http[0].options.headers, { Host: 'news.example.com', Accept: 'application/json', 'Accept-Encoding': 'identity', 'User-Agent': userAgent })
   for (let i = 0; i < 6; i++) await rejected(readPublicJson(page))
   await rejected(readPublicJson('http://news.example.com/'))
   assert.equal(calls.http.length, 7)

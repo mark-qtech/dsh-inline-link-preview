@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { IncomingMessage, ServerResponse, createServer, get as httpGet } from 'node:http'
+import { once } from 'node:events'
 import test from 'node:test'
-import { createHandler, createMetadataLookup } from '../index.js'
+import { apply, Config, createHandler, createMetadataLookup, parseLooseJson } from '../index.js'
 import { parseLink } from '../link-policy.js'
 
 const doc = 'https://team.feishu.cn/docx/ExampleDoc0001'
@@ -11,7 +13,7 @@ const owner = { peer: { principal: { kind: 'owner' } } }
 const makeCtx = admission => ({ connection: { admit: () => admission } })
 async function invoke(handler, url, method = 'GET', headers = {}) {
   const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, end(s) { this.body = s && JSON.parse(s) } }
-  await handler({ url: '/feishu-link-preview?url=' + encodeURIComponent(url), method, headers }, res)
+  await handler({ url: '/feishu-link-preview?url=' + encodeURIComponent(url), method, headers: { 'x-dsh-inline-preview': '1', ...headers } }, res)
   return res
 }
 
@@ -23,8 +25,16 @@ test('the real route checks ownership before all reads; HEAD does not start netw
   }
   const get = createHandler(makeCtx(owner), metadata)
   assert.equal((await invoke(get, github, 'GET', { 'sec-fetch-site': 'cross-site' })).statusCode, 403)
+  assert.equal((await invoke(get, github, 'GET', { 'sec-fetch-site': 'same-site' })).statusCode, 403)
+  assert.equal((await invoke(get, github, 'GET', { 'sec-fetch-site': 'none' })).statusCode, 403)
+  assert.equal((await invoke(get, github, 'GET', { 'sec-fetch-site': 'same-origin', 'x-dsh-inline-preview': undefined })).statusCode, 403)
+  assert.equal((await invoke(get, github, 'GET', { 'x-dsh-inline-preview': 'wrong' })).statusCode, 403)
+  const preflight = await invoke(get, github, 'OPTIONS', { 'origin': 'https://evil.example', 'access-control-request-headers': 'x-dsh-inline-preview' })
+  assert.equal(preflight.statusCode, 405)
+  assert.equal(preflight.headers['access-control-allow-origin'], undefined)
+  assert.equal(preflight.headers['access-control-allow-headers'], undefined)
   assert.equal((await invoke(get, github, 'POST')).statusCode, 405)
-  assert.equal((await invoke(get, github, 'HEAD')).statusCode, 200)
+  assert.equal((await invoke(get, github, 'HEAD', { 'x-dsh-inline-preview': undefined })).statusCode, 200)
   assert.equal((await invoke(get, 'https://localhost/doc')).statusCode, 400)
   assert.equal((await invoke(get, web + '&token=sample')).statusCode, 400)
   assert.equal(hits, 0)
@@ -55,10 +65,16 @@ test('route -> policy -> reader -> extracted title: distinct Feishu, GitHub, WeC
   ]) {
     const res = await invoke(get, url)
     assert.equal(res.statusCode, 200); assert.equal(res.headers['cache-control'], 'no-store')
-    assert.equal(res.body.ok, true); assert.equal(res.body.kind, kind); assert.match(res.body.title, pattern)
+    assert.equal(res.body.ok, true, `lookup failed for ${url}: ${JSON.stringify(res.body)}`); assert.equal(res.body.kind, kind); assert.match(res.body.title, pattern)
     assert.deepEqual(Object.keys(res.body).sort(), ['kind','ok','title'])
   }
   assert.deepEqual(documentReads, [doc]); assert.deepEqual(publicReads, [github, wx, web])
+})
+
+test('Feishu JSON parser handles bounded progress output and refuses excessive candidates', () => {
+  assert.deepEqual(parseLooseJson('progress: {not-json}\n{"ok":true,"data":{"title":"Title"}}'), { ok: true, data: { title: 'Title' } })
+  assert.equal(parseLooseJson('{not-json}\n'.repeat(8) + '{"ok":true}'), null)
+  assert.equal(parseLooseJson('{"a":'.repeat(10000)), null)
 })
 
 test('Feishu labels strip bidi controls and bound long titles without decoding HTML entities', async () => {
@@ -156,6 +172,91 @@ test('npm lookalike hosts and unsupported npm routes do not reach registry adapt
   assert.equal(jsonReads, 0)
 })
 
+test('npm query variants reuse only a verified package version title', async () => {
+  let jsonReads = 0
+  const lookup = createMetadataLookup({
+    async readJson(url) {
+      jsonReads++
+      const version = new URL(url).pathname.split('/').at(-1)
+      return { name: 'pkg', version }
+    },
+    async readHtml() { throw Error('HTML is not expected') },
+  })
+  const first = 'https://www.npmjs.com/package/pkg/v/1.2.3?tab=readme'
+  const second = 'https://npmjs.com/package/pkg/v/1.2.3?tab=versions'
+  const differentVersion = 'https://www.npmjs.com/package/pkg/v/2.0.0?tab=readme'
+  assert.equal((await lookup(parseLink(first))).title, 'pkg@1.2.3 - npm')
+  assert.equal((await lookup(parseLink(second))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 1)
+  assert.equal((await lookup(parseLink(differentVersion))).title, 'pkg@2.0.0 - npm')
+  assert.equal(jsonReads, 2)
+})
+
+test('npm HTML fallback and invalid registry data never seed the verified cache', async () => {
+  let jsonReads = 0, htmlReads = 0
+  const lookup = createMetadataLookup({
+    async readJson() {
+      jsonReads++
+      return jsonReads === 1 ? { name: 'other', version: '1.2.3' } : { name: 'pkg', version: '1.2.3' }
+    },
+    async readHtml(url) {
+      htmlReads++
+      return { url, html: '<html><title>Unverified page title</title></html>' }
+    },
+  })
+  const page = 'https://www.npmjs.com/package/pkg/v/1.2.3'
+  assert.equal((await lookup(parseLink(page + '?tab=readme'))).title, 'Unverified page title')
+  assert.equal((await lookup(parseLink(page + '?tab=versions'))).title, 'pkg@1.2.3 - npm')
+  assert.equal((await lookup(parseLink(page + '?tab=dependencies'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 2)
+  assert.equal(htmlReads, 1)
+})
+
+test('verified npm cache expires rather than extending TTL on a hit', async t => {
+  let now = 1_000_000, jsonReads = 0
+  t.mock.method(Date, 'now', () => now)
+  const lookup = createMetadataLookup({ async readJson() { jsonReads++; return { name: 'pkg', version: '1.2.3' } } })
+  const page = 'https://www.npmjs.com/package/pkg/v/1.2.3?view='
+  assert.equal((await lookup(parseLink(page + 'one'))).title, 'pkg@1.2.3 - npm')
+  now += 10 * 60 * 1000 - 1
+  assert.equal((await lookup(parseLink(page + 'two'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 1)
+  now++
+  assert.equal((await lookup(parseLink(page + 'three'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 2)
+})
+
+test('a page variant cannot outlive the verified npm entry it reused', async t => {
+  let now = 1_000_000, jsonReads = 0
+  t.mock.method(Date, 'now', () => now)
+  const lookup = createMetadataLookup({ async readJson() { jsonReads++; return { name: 'pkg', version: '1.2.3' } } })
+  const page = 'https://www.npmjs.com/package/pkg/v/1.2.3?view='
+  assert.equal((await lookup(parseLink(page + 'one'))).title, 'pkg@1.2.3 - npm')
+  now += 10 * 60 * 1000 - 1
+  assert.equal((await lookup(parseLink(page + 'two'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 1)
+  now++
+  // Re-request the SAME variant that was populated a millisecond before expiry.
+  assert.equal((await lookup(parseLink(page + 'two'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 2)
+  assert.equal((await lookup(parseLink(page + 'one'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 2)
+})
+
+test('verified npm cache has a fixed entry limit', async () => {
+  let jsonReads = 0
+  const lookup = createMetadataLookup({ async readJson(url) {
+    jsonReads++
+    return { name: new URL(url).pathname.split('/')[1], version: '1.0.0' }
+  } })
+  for (let i = 0; i <= 200; i++) {
+    assert.equal((await lookup(parseLink(`https://www.npmjs.com/package/p${i}/v/1.0.0`))).ok, true)
+  }
+  assert.equal(jsonReads, 201)
+  assert.equal((await lookup(parseLink('https://www.npmjs.com/package/p0/v/1.0.0?view=again'))).ok, true)
+  assert.equal(jsonReads, 202)
+})
+
 test('same-URL concurrent lookups share work, unique active requests are bounded', async () => {
   let count = 0
   const ready = Promise.withResolvers()
@@ -165,4 +266,728 @@ test('same-URL concurrent lookups share work, unique active requests are bounded
   assert.deepEqual(await lookup(parseLink('https://example.com/overflow')), { ok: false, error: 'busy' })
   ready.resolve(); assert.ok((await Promise.all(active)).every(r => r.ok)); assert.equal(count, 8)
   assert.equal((await lookup(first)).ok, true); assert.equal(count, 8)
+})
+
+test('one subscriber can abort without canceling shared or signal-free subscribers', async () => {
+  const ready = Promise.withResolvers()
+  const first = new AbortController(), second = new AbortController()
+  let reads = 0, upstream
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    reads++; upstream = signal
+    await ready.promise
+    return { url, html: '<title>Shared title</title>' }
+  } })
+  const target = parseLink(web)
+  const canceled = lookup(target, first.signal)
+  const active = lookup(target, second.signal)
+  const withoutSignal = lookup(target)
+  await Promise.resolve()
+  assert.equal(reads, 1)
+  first.abort()
+  assert.deepEqual(await canceled, { ok: false, error: 'unavailable' })
+  assert.equal(upstream.aborted, false)
+  ready.resolve()
+  assert.equal((await active).title, 'Shared title')
+  assert.equal((await withoutSignal).title, 'Shared title')
+  second.abort() // A completed subscriber cannot cancel the completed job or cache.
+  assert.equal(upstream.aborted, false)
+  assert.equal((await lookup(target)).title, 'Shared title')
+  assert.equal(reads, 1)
+})
+
+test('shared jobs cap active waiters and remove canceled waiters without harming peers', async t => {
+  const ready = Promise.withResolvers(), target = parseLink('https://example.com/waiters')
+  t.after(() => ready.resolve())
+  let reads = 0
+  const lookup = createMetadataLookup({ async readHtml(url) { reads++; await ready.promise; return { url, html: '<title>Shared</title>' } } })
+  const firstController = new AbortController(), first = lookup(target, firstController.signal)
+  const peers = Array.from({ length: 127 }, () => lookup(target))
+  await Promise.resolve()
+  assert.equal(reads, 1)
+  assert.deepEqual(await lookup(target), { ok: false, error: 'busy' })
+  firstController.abort()
+  assert.deepEqual(await first, { ok: false, error: 'unavailable' })
+  for (let i = 0; i < 1000; i++) {
+    const controller = new AbortController()
+    const waiter = lookup(target, controller.signal)
+    controller.abort()
+    assert.deepEqual(await waiter, { ok: false, error: 'unavailable' })
+  }
+  const replacement = lookup(target)
+  ready.resolve()
+  assert.ok((await Promise.all([...peers, replacement])).every(result => result.title === 'Shared'))
+  assert.equal(reads, 1)
+})
+
+test('canceled old work cannot evict a same-key retry admitted into a spare physical slot', async () => {
+  const readers = []
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    const ready = Promise.withResolvers()
+    readers.push({ url, signal, ready })
+    return ready.promise // Deliberately ignore abort to exercise a late old completion.
+  } })
+  const targets = Array.from({ length: 7 }, (_, i) => parseLink(`https://example.com/post/${i}`))
+  const controllers = targets.map(() => new AbortController())
+  const active = targets.map((target, i) => lookup(target, controllers[i].signal))
+  const sharedController = new AbortController()
+  const shared = lookup(targets[0], sharedController.signal)
+  await Promise.resolve()
+  assert.equal(readers.length, 7)
+  controllers[0].abort()
+  assert.equal(readers[0].signal.aborted, false)
+  sharedController.abort()
+  assert.equal(readers[0].signal.aborted, true)
+  assert.deepEqual(await active[0], { ok: false, error: 'unavailable' })
+  assert.deepEqual(await shared, { ok: false, error: 'unavailable' })
+
+  // Old canceled work still occupies a slot, but one of eight remains free.
+  const retry = lookup(targets[0])
+  await Promise.resolve()
+  assert.equal(readers.length, 8)
+  assert.deepEqual(await lookup(parseLink('https://example.com/overflow')), { ok: false, error: 'busy' })
+  readers[0].ready.resolve({ url: targets[0].lookup, html: '<title>Obsolete title</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+  const joining = lookup(targets[0])
+  await Promise.resolve()
+  assert.equal(readers.length, 8, 'old finally must not delete the newer inflight job')
+  readers[7].ready.resolve({ url: targets[0].lookup, html: '<title>Retried title</title>' })
+  assert.equal((await retry).title, 'Retried title')
+  assert.equal((await joining).title, 'Retried title')
+  assert.equal((await lookup(targets[0])).title, 'Retried title')
+  for (let i = 1; i < 7; i++) readers[i].ready.resolve({ url: targets[i].lookup, html: '<title>Other title</title>' })
+  assert.ok((await Promise.all(active.slice(1))).every(result => result.ok))
+})
+
+test('eight abort-ignoring readers keep all slots until they really settle', async () => {
+  const readers = [], controllers = Array.from({ length: 8 }, () => new AbortController())
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    const ready = Promise.withResolvers()
+    readers.push({ url, signal, ready })
+    return ready.promise
+  } })
+  const targets = controllers.map((_, i) => parseLink(`https://example.com/stuck/${i}`))
+  const pending = targets.map((target, i) => lookup(target, controllers[i].signal))
+  await Promise.resolve()
+  assert.equal(readers.length, 8)
+  controllers.forEach(controller => controller.abort())
+  assert.deepEqual(await Promise.all(pending), Array.from({ length: 8 }, () => ({ ok: false, error: 'unavailable' })))
+  assert.ok(readers.every(reader => reader.signal.aborted))
+  for (let i = 0; i < 32; i++) {
+    assert.deepEqual(await lookup(parseLink(`https://example.com/retry/${i}`)), { ok: false, error: 'busy' })
+  }
+  assert.deepEqual(await lookup(targets[0]), { ok: false, error: 'busy' })
+  assert.equal(readers.length, 8, 'repeated cancellation must not create more physical readers')
+  readers[0].ready.resolve({ url: readers[0].url, html: '<title>Stale</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+  const retry = lookup(targets[0])
+  await Promise.resolve()
+  assert.equal(readers.length, 9, 'one real completion makes one slot available')
+  assert.deepEqual(await lookup(parseLink('https://example.com/overflow')), { ok: false, error: 'busy' })
+  readers[8].ready.resolve({ url: readers[8].url, html: '<title>Fresh</title>' })
+  assert.equal((await retry).title, 'Fresh')
+  for (let i = 1; i < 8; i++) readers[i].ready.resolve({ url: readers[i].url, html: '<title>Done</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+})
+
+test('a late abandoned success cannot overwrite a completed retry cache', async () => {
+  const reads = [], controller = new AbortController()
+  const lookup = createMetadataLookup({ async readHtml(url) {
+    const ready = Promise.withResolvers()
+    reads.push({ url, ready })
+    return ready.promise
+  } })
+  const target = parseLink(web), abandoned = lookup(target, controller.signal)
+  await Promise.resolve()
+  controller.abort()
+  assert.deepEqual(await abandoned, { ok: false, error: 'unavailable' })
+  const retry = lookup(target)
+  await Promise.resolve()
+  reads[1].ready.resolve({ url: web, html: '<title>New title</title>' })
+  assert.equal((await retry).title, 'New title')
+  reads[0].ready.resolve({ url: web, html: '<title>Old title</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await lookup(target)).title, 'New title')
+  assert.equal(reads.length, 2)
+})
+
+test('dynamic DNS fallback is sampled once at each new job, not later or on cache hits', async () => {
+  let enabled = true, getterReads = 0
+  const seen = []
+  const lookup = createMetadataLookup({
+    publicDnsFallback: () => { getterReads++; return enabled },
+    async readHtml(url, { publicDnsFallback }) {
+      seen.push(publicDnsFallback)
+      return { url, html: '<title>Public</title>' }
+    },
+  })
+  const first = parseLink('https://example.com/snapshot-one')
+  const pending = lookup(first)
+  enabled = false // The first job has been admitted but its reader has not started.
+  const second = lookup(parseLink('https://example.com/snapshot-two'))
+  assert.ok((await pending).ok)
+  assert.ok((await second).ok)
+  assert.deepEqual(seen, [true, false])
+  assert.equal(getterReads, 2)
+  assert.ok((await lookup(first)).ok)
+  assert.equal(getterReads, 2)
+})
+
+test('reset cancels subscribers, clears all caches, and uses a fresh DNS setting per job', async () => {
+  let enabled = true, getterReads = 0, jsonReads = 0
+  const calls = [], counts = new Map(), late = Promise.withResolvers()
+  const lookup = createMetadataLookup({
+    publicDnsFallback: () => { getterReads++; return enabled },
+    async readJson(_url, { publicDnsFallback }) {
+      jsonReads++; calls.push(['json', publicDnsFallback])
+      return { name: 'pkg', version: '1.2.3' }
+    },
+    async readHtml(url, { signal, publicDnsFallback }) {
+      const count = (counts.get(url) ?? 0) + 1
+      counts.set(url, count); calls.push([url, publicDnsFallback, signal])
+      if (url.endsWith('/late') && count === 1) return late.promise // Ignore abort.
+      if (url.endsWith('/negative') && count === 1) return { url, html: '<html></html>' }
+      return { url, html: `<title>${publicDnsFallback ? 'Fallback on' : 'Fallback off'}</title>` }
+    },
+  })
+  const good = parseLink('https://example.com/good'), negative = parseLink('https://example.com/negative')
+  const stale = parseLink('https://example.com/late')
+  const pkg = 'https://www.npmjs.com/package/pkg/v/1.2.3?view='
+  assert.equal((await lookup(good)).title, 'Fallback on')
+  assert.deepEqual(await lookup(negative), { ok: false, error: 'unavailable' })
+  assert.equal((await lookup(parseLink(pkg + 'first'))).ok, true)
+  const first = lookup(stale), shared = lookup(stale)
+  await Promise.resolve()
+  const old = calls.find(([url]) => url === stale.lookup)
+  assert.equal(old[1], true)
+  assert.equal(getterReads, 4, 'shared callers and cache hits do not create new jobs')
+  enabled = false
+  lookup.reset()
+  assert.deepEqual(await first, { ok: false, error: 'unavailable' })
+  assert.deepEqual(await shared, { ok: false, error: 'unavailable' })
+  assert.equal(old[2].aborted, true)
+  assert.equal((await lookup(good)).title, 'Fallback off')
+  assert.equal((await lookup(negative)).title, 'Fallback off')
+  assert.equal((await lookup(parseLink(pkg + 'second'))).ok, true)
+  assert.equal(jsonReads, 2, 'reset clears the verified npm cache as well as page entries')
+  assert.equal((await lookup(stale)).title, 'Fallback off')
+  late.resolve({ url: stale.lookup, html: '<title>Stale old mode</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await lookup(stale)).title, 'Fallback off', 'late reset work cannot replace the new cache')
+  assert.equal(counts.get(stale.lookup), 2)
+  assert.equal(getterReads, 8)
+  assert.deepEqual(calls.filter(([type]) => type === 'json').map(([, fallback]) => fallback), [true, false])
+})
+
+test('reset does not abort a new job started reentrantly by an old abort listener', async () => {
+  const ready = Promise.withResolvers(), optionsSeen = []
+  let enabled = true, newJob
+  const lookup = createMetadataLookup({
+    publicDnsFallback: () => enabled,
+    async readHtml(url, { signal, publicDnsFallback }) {
+      optionsSeen.push({ url, signal, publicDnsFallback })
+      if (url.endsWith('/old-one')) signal.addEventListener('abort', () => {
+        newJob = lookup(parseLink('https://example.com/reentrant-new'))
+      }, { once: true })
+      await ready.promise
+      return { url, html: '<title>Result</title>' }
+    },
+  })
+  const oldOne = lookup(parseLink('https://example.com/old-one'))
+  const oldTwo = lookup(parseLink('https://example.com/old-two'))
+  await Promise.resolve()
+  enabled = false
+  lookup.reset()
+  assert.ok(newJob)
+  assert.deepEqual(await oldOne, { ok: false, error: 'unavailable' })
+  assert.deepEqual(await oldTwo, { ok: false, error: 'unavailable' })
+  await Promise.resolve()
+  const fresh = optionsSeen.find(item => item.url.endsWith('/reentrant-new'))
+  assert.equal(fresh.publicDnsFallback, false)
+  assert.equal(fresh.signal.aborted, false)
+  ready.resolve()
+  assert.equal((await newJob).title, 'Result')
+})
+
+test('reset prevents an abort-ignoring registry result from repopulating verified cache', async () => {
+  const late = Promise.withResolvers(), started = Promise.withResolvers()
+  let jsonReads = 0, htmlReads = 0
+  const lookup = createMetadataLookup({
+    async readJson() {
+      jsonReads++
+      if (jsonReads === 1) { started.resolve(); return late.promise }
+      return { name: 'pkg', version: '1.2.3' }
+    },
+    async readHtml() { htmlReads++; throw Error('unexpected fallback') },
+  })
+  const page = 'https://www.npmjs.com/package/pkg/v/1.2.3?view='
+  const old = lookup(parseLink(page + 'old'))
+  await started.promise
+  lookup.reset()
+  assert.deepEqual(await old, { ok: false, error: 'unavailable' })
+  late.resolve({ name: 'pkg', version: '1.2.3' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await lookup(parseLink(page + 'new'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 2)
+  assert.equal(htmlReads, 0)
+})
+
+test('reset cannot bypass eight physical slots, even when readers ignore abort', async () => {
+  const readers = []
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    const ready = Promise.withResolvers()
+    readers.push({ url, signal, ready })
+    return ready.promise
+  } })
+  const targets = Array.from({ length: 8 }, (_, i) => parseLink(`https://example.com/reset/${i}`))
+  const pending = targets.map(target => lookup(target))
+  await Promise.resolve()
+  assert.equal(readers.length, 8)
+  for (let i = 0; i < 4; i++) lookup.reset()
+  assert.deepEqual(await Promise.all(pending), Array.from({ length: 8 }, () => ({ ok: false, error: 'unavailable' })))
+  assert.ok(readers.every(reader => reader.signal.aborted))
+  for (let i = 0; i < 16; i++) {
+    assert.deepEqual(await lookup(parseLink(`https://example.com/after-reset/${i}`)), { ok: false, error: 'busy' })
+  }
+  assert.equal(readers.length, 8)
+  readers[0].ready.resolve({ url: readers[0].url, html: '<title>Stale</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+  const retry = lookup(targets[0])
+  await Promise.resolve()
+  assert.equal(readers.length, 9)
+  readers[8].ready.resolve({ url: readers[8].url, html: '<title>After reset</title>' })
+  assert.equal((await retry).title, 'After reset')
+  for (let i = 1; i < 8; i++) readers[i].ready.resolve({ url: readers[i].url, html: '<title>Done</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+})
+
+test('an already aborted subscriber does not start work or consume a cache result', async () => {
+  let reads = 0
+  const lookup = createMetadataLookup({ async readHtml(url) { reads++; return { url, html: '<title>Fresh title</title>' } } })
+  const controller = new AbortController()
+  controller.abort()
+  const target = parseLink(web)
+  assert.deepEqual(await lookup(target, controller.signal), { ok: false, error: 'unavailable' })
+  assert.equal(reads, 0)
+  assert.equal((await lookup(target)).title, 'Fresh title')
+  assert.deepEqual(await lookup(target, controller.signal), { ok: false, error: 'unavailable' })
+  assert.equal(reads, 1)
+})
+
+test('canceled npm registry work neither starts HTML fallback nor seeds verified cache', async () => {
+  const late = Promise.withResolvers(), controller = new AbortController()
+  let jsonReads = 0, htmlReads = 0, upstream
+  const lookup = createMetadataLookup({
+    async readJson(_url, { signal }) {
+      jsonReads++
+      if (jsonReads === 1) { upstream = signal; return late.promise }
+      return { name: 'pkg', version: '1.2.3' }
+    },
+    async readHtml() { htmlReads++; throw Error('not expected') },
+  })
+  const page = 'https://www.npmjs.com/package/pkg/v/1.2.3?tab='
+  const canceled = lookup(parseLink(page + 'readme'), controller.signal)
+  await Promise.resolve()
+  controller.abort()
+  assert.equal(upstream.aborted, true)
+  assert.deepEqual(await canceled, { ok: false, error: 'unavailable' })
+  late.resolve({ name: 'pkg', version: '1.2.3' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await lookup(parseLink(page + 'versions'))).title, 'pkg@1.2.3 - npm')
+  assert.equal(jsonReads, 2)
+  assert.equal(htmlReads, 0)
+})
+
+test('npm fallback uses the same cancelable signal and budget as registry', async () => {
+  const controller = new AbortController(), started = Promise.withResolvers(), late = Promise.withResolvers()
+  let registrySignal, registryBudget, fallbackSignal
+  const lookup = createMetadataLookup({
+    async readJson(_url, options) {
+      registrySignal = options.signal; registryBudget = options.budget
+      throw Error('registry unavailable')
+    },
+    async readHtml(_url, options) {
+      fallbackSignal = options.signal
+      assert.equal(options.signal, registrySignal)
+      assert.equal(options.budget, registryBudget)
+      started.resolve()
+      return late.promise
+    },
+  })
+  const target = parseLink('https://www.npmjs.com/package/pkg/v/1.2.3')
+  const canceled = lookup(target, controller.signal)
+  await started.promise
+  controller.abort()
+  assert.equal(fallbackSignal.aborted, true)
+  assert.deepEqual(await canceled, { ok: false, error: 'unavailable' })
+  late.resolve({ url: target.lookup, html: '<title>Late HTML</title>' })
+  await new Promise(resolve => setImmediate(resolve))
+})
+
+function nodeExchange(url = web) {
+  // Use Node's HTTP message/response classes, with no socket or network traffic.
+  const req = new IncomingMessage(null)
+  req.method = 'GET'
+  req.url = '/feishu-link-preview?url=' + encodeURIComponent(url)
+  req.headers['x-dsh-inline-preview'] = '1'
+  req.complete = true
+  const res = new ServerResponse(req), writes = []
+  let finished = false
+  Object.defineProperty(res, 'writableFinished', { get: () => finished })
+  res.end = payload => {
+    writes.push(payload)
+    finished = true
+    res.emit('finish')
+    res.emit('close')
+    return res
+  }
+  return { req, res, writes }
+}
+
+test('normal Node request close and finished response close do not cancel a live lookup', async () => {
+  const ready = Promise.withResolvers(), started = Promise.withResolvers()
+  let upstream
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    upstream = signal; started.resolve()
+    await ready.promise
+    return { url, html: '<title>Normal completion</title>' }
+  } })
+  const { req, res, writes } = nodeExchange()
+  const result = createHandler(makeCtx(owner), lookup)(req, res)
+  await started.promise
+  req.emit('close') // IncomingMessage emits close after a fully received request too.
+  assert.equal(upstream.aborted, false)
+  ready.resolve()
+  await result
+  assert.equal(writes.length, 1)
+  assert.equal(JSON.parse(writes[0]).title, 'Normal completion')
+  assert.equal(upstream.aborted, false)
+  assert.equal(req.listenerCount('aborted'), 0)
+  assert.equal(req.listenerCount('close'), 0)
+  assert.equal(res.listenerCount('close'), 0)
+})
+
+test('Node premature response close, request aborted, and incomplete request close never write back', async () => {
+  for (const event of ['response-close', 'request-aborted', 'request-close']) {
+    const ready = Promise.withResolvers(), started = Promise.withResolvers()
+    let upstream
+    const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+      upstream = signal; started.resolve()
+      await ready.promise // Ignore abort so the test also checks late completion.
+      return { url, html: '<title>Too late</title>' }
+    } })
+    const { req, res, writes } = nodeExchange()
+    const result = createHandler(makeCtx(owner), lookup)(req, res)
+    await started.promise
+    if (event === 'response-close') res.emit('close')
+    if (event === 'request-aborted') { req.aborted = true; req.emit('aborted') }
+    if (event === 'request-close') { req.complete = false; req.emit('close') }
+    assert.equal(upstream.aborted, true, event)
+    await result
+    assert.equal(writes.length, 0, event)
+    ready.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(writes.length, 0, event)
+    assert.equal(req.listenerCount('aborted'), 0)
+    assert.equal(req.listenerCount('close'), 0)
+    assert.equal(res.listenerCount('close'), 0)
+  }
+})
+
+test('one disconnected Node response leaves a second response subscribed to shared work', async () => {
+  const ready = Promise.withResolvers(), started = Promise.withResolvers()
+  let upstream, reads = 0
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    reads++; upstream = signal; started.resolve()
+    await ready.promise
+    return { url, html: '<title>Shared route result</title>' }
+  } })
+  const handler = createHandler(makeCtx(owner), lookup)
+  const first = nodeExchange(), second = nodeExchange()
+  const firstPending = handler(first.req, first.res), secondPending = handler(second.req, second.res)
+  await started.promise
+  first.res.emit('close')
+  await firstPending
+  assert.equal(first.writes.length, 0)
+  assert.equal(upstream.aborted, false)
+  ready.resolve()
+  await secondPending
+  assert.equal(second.writes.length, 1)
+  assert.equal(JSON.parse(second.writes[0]).title, 'Shared route result')
+  assert.equal(reads, 1)
+})
+
+test('a request already disconnected does not start a metadata lookup', async () => {
+  let hits = 0
+  const { req, res, writes } = nodeExchange()
+  req.aborted = true
+  await createHandler(makeCtx(owner), async () => { hits++; return { ok: true, title: 'No' } })(req, res)
+  assert.equal(hits, 0)
+  assert.equal(writes.length, 0)
+  assert.equal(req.listenerCount('aborted'), 0)
+  assert.equal(res.listenerCount('close'), 0)
+})
+
+test('real loopback HTTP keeps normal requests and cancels disconnected clients', { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers(), canceled = Promise.withResolvers()
+  const failures = []
+  const lookup = createMetadataLookup({ async readHtml(url, { signal }) {
+    if (url === web) {
+      await new Promise(resolve => setImmediate(resolve))
+      return { url, html: '<title>Actual HTTP result</title>' }
+    }
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => { canceled.resolve(); reject(Error('canceled')) }, { once: true })
+      started.resolve()
+    })
+  } })
+  const handler = createHandler(makeCtx(owner), lookup)
+  const server = createServer((req, res) => {
+    handler(req, res).catch(error => { failures.push(error); res.destroy() })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const endpoint = url => `http://127.0.0.1:${server.address().port}/feishu-link-preview?url=${encodeURIComponent(url)}`
+  const normal = await new Promise((resolve, reject) => {
+    const request = httpGet(endpoint(web), { agent: false, headers: { 'x-dsh-inline-preview': '1' } }, response => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { body += chunk })
+      response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(body) }))
+      response.on('error', reject)
+    })
+    request.on('error', reject)
+  })
+  assert.equal(normal.status, 200)
+  assert.equal(normal.body.title, 'Actual HTTP result')
+
+  const request = httpGet(endpoint('https://example.com/abort-probe'), { agent: false, headers: { 'x-dsh-inline-preview': '1' } })
+  request.on('error', () => {}) // expected ECONNRESET after the deliberate client disconnect
+  await started.promise
+  request.destroy()
+  await canceled.promise
+  assert.deepEqual(failures, [])
+})
+
+test('Feishu deadline releases callers but keeps uncooperative work counted', async t => {
+  const timers = [], ready = Promise.withResolvers(), started = Promise.withResolvers(), held = Promise.withResolvers()
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => {
+    const timer = { callback, ms, cleared: false, unref() {} }
+    timers.push(timer)
+    return timer
+  })
+  t.mock.method(globalThis, 'clearTimeout', timer => { if (timer) timer.cleared = true })
+  let docSignal, reads = 0
+  const lookup = createMetadataLookup({
+    async inspectDocument(_url, signal) { docSignal = signal; started.resolve(); return ready.promise },
+    async readHtml(url) { reads++; await held.promise; return { url, html: '<title>Other</title>' } },
+  })
+  const holders = Array.from({ length: 7 }, (_, i) => lookup(parseLink(`https://example.com/deadline/${i}`)))
+  const pending = lookup(parseLink(doc))
+  await started.promise
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].ms, 8000)
+  timers[0].callback()
+  assert.equal(docSignal.aborted, true)
+  assert.deepEqual(await pending, { ok: false, error: 'unavailable' })
+  assert.deepEqual(await lookup(parseLink('https://example.com/still-busy')), { ok: false, error: 'busy' })
+  assert.deepEqual(await lookup(parseLink(doc)), { ok: false, error: 'busy' }, 'timed-out work is not joinable')
+  ready.resolve('Late document')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(timers[0].cleared, true)
+  const after = lookup(parseLink('https://example.com/after-deadline'))
+  await Promise.resolve()
+  assert.equal(reads, 8)
+  held.resolve()
+  assert.ok((await Promise.all([...holders, after])).every(result => result.ok))
+})
+
+test('Feishu physical work is limited across lookup instances without blocking public pages', async t => {
+  const gates = [Promise.withResolvers(), Promise.withResolvers()]
+  t.after(() => gates.forEach(gate => gate.resolve('Cleanup')))
+  const started = Promise.withResolvers()
+  let calls = 0
+  const inspectDocument = async () => {
+    const n = calls++
+    if (n === 1) started.resolve()
+    return n < 2 ? gates[n].promise : 'Fresh document'
+  }
+  const options = { inspectDocument, async readHtml(url) { return { url, html: '<title>Public page</title>' } } }
+  const firstLookup = createMetadataLookup(options), secondLookup = createMetadataLookup(options)
+  const firstController = new AbortController(), secondController = new AbortController()
+  const first = firstLookup(parseLink(doc), firstController.signal)
+  const second = secondLookup(parseLink('https://example.feishu.cn/wiki/SECOND_TOKEN_123'), secondController.signal)
+  await started.promise
+  assert.deepEqual(await firstLookup(parseLink('https://example.feishu.cn/docx/ANOTHER_TOKEN_123')), { ok: false, error: 'busy' })
+  assert.equal((await firstLookup(parseLink('https://example.com/public'))).title, 'Public page')
+  firstController.abort(); secondController.abort()
+  assert.deepEqual(await first, { ok: false, error: 'unavailable' })
+  assert.deepEqual(await second, { ok: false, error: 'unavailable' })
+  firstLookup.reset(); secondLookup.reset()
+  assert.deepEqual(await firstLookup(parseLink(doc)), { ok: false, error: 'busy' }, 'canceled producers still hold their slots')
+  gates[0].resolve('Canceled result'); gates[1].resolve('Canceled result')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await secondLookup(parseLink(doc))).title, 'Fresh document')
+})
+
+test('video pages use only the fixed official endpoint and validate its returned identity', async () => {
+  const cases = [
+    {
+      page: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42#part',
+      api: 'https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ&format=json',
+      data: { type: 'video', provider_name: 'YouTube', title: 'Example video', thumbnail_url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' },
+      title: 'Example video',
+    },
+    {
+      page: 'https://www.bilibili.com/video/BV1N7DCBtEkh/?spm_id_from=test#part',
+      api: 'https://api.bilibili.com/x/web-interface/view?bvid=BV1N7DCBtEkh',
+      data: { code: 0, data: { bvid: 'BV1N7DCBtEkh', title: '测试视频' } },
+      title: '测试视频',
+    },
+  ]
+  for (const entry of cases) {
+    let jsonReads = 0, htmlReads = 0
+    const lookup = createMetadataLookup({
+      publicDnsFallback: true,
+      async readJson(url, options) {
+        jsonReads++
+        assert.equal(url, entry.api)
+        assert.equal(options.publicDnsFallback, true)
+        assert.ok(options.signal instanceof AbortSignal)
+        assert.ok(Object.isFrozen(options.budget))
+        assert.equal(options.allowUrl(new URL(entry.api)), true)
+        assert.equal(options.allowUrl(new URL(entry.api + '&extra=1')), false)
+        assert.equal(options.allowUrl(new URL('https://example.com/')), false)
+        return entry.data
+      },
+      async readHtml() { htmlReads++; throw Error('not expected') },
+    })
+    const handler = createHandler(makeCtx(owner), lookup)
+    assert.deepEqual((await invoke(handler, entry.page)).body, { ok: true, kind: 'web', title: entry.title })
+    assert.equal(jsonReads, 1)
+    assert.equal(htmlReads, 0)
+  }
+})
+
+test('verified video titles are reused across supported share URLs, but not across identities', async () => {
+  let reads = 0
+  const lookup = createMetadataLookup({
+    async readJson(url) {
+      reads++
+      if (url.startsWith('https://api.bilibili.com/')) return { code: 0, data: { bvid: 'BV1N7DCBtEkh', title: 'Bili title' } }
+      return { type: 'video', provider_name: 'YouTube', title: 'YouTube title', thumbnail_url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' }
+    },
+  })
+  assert.equal((await lookup(parseLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42'))).title, 'YouTube title')
+  assert.equal((await lookup(parseLink('https://youtu.be/dQw4w9WgXcQ?feature=shared'))).title, 'YouTube title')
+  assert.equal(reads, 1)
+  assert.equal((await lookup(parseLink('https://www.bilibili.com/video/BV1N7DCBtEkh/?spm=test'))).title, 'Bili title')
+  assert.equal((await lookup(parseLink('https://bilibili.com/video/BV1N7DCBtEkh?other=1'))).title, 'Bili title')
+  assert.equal(reads, 2)
+  lookup.reset()
+  assert.equal((await lookup(parseLink('https://youtu.be/dQw4w9WgXcQ?feature=again'))).title, 'YouTube title')
+  assert.equal(reads, 3)
+})
+
+test('a video variant never outlives the verified result it reused', async t => {
+  let now = 1_000_000, reads = 0
+  t.mock.method(Date, 'now', () => now)
+  const lookup = createMetadataLookup({ async readJson() {
+    reads++
+    return { type: 'video', provider_name: 'YouTube', title: 'Video title', thumbnail_url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' }
+  } })
+  const first = parseLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42')
+  const second = parseLink('https://youtu.be/dQw4w9WgXcQ?feature=shared')
+  assert.equal((await lookup(first)).title, 'Video title')
+  now += 10 * 60 * 1000 - 1
+  assert.equal((await lookup(second)).title, 'Video title')
+  assert.equal(reads, 1)
+  now++
+  assert.equal((await lookup(second)).title, 'Video title')
+  assert.equal(reads, 2)
+})
+
+test('invalid video identity and generic HTML never seed the verified video cache', async () => {
+  let reads = 0, htmlReads = 0
+  const lookup = createMetadataLookup({
+    async readJson() {
+      reads++
+      return { type: 'video', provider_name: 'YouTube', title: 'Video title', thumbnail_url: `https://i.ytimg.com/vi/${reads === 1 ? 'abcdefghijk' : 'dQw4w9WgXcQ'}/hqdefault.jpg` }
+    },
+    async readHtml(url) { htmlReads++; return { url, html: '<title>Fallback page</title>' } },
+  })
+  assert.equal((await lookup(parseLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1'))).title, 'Fallback page')
+  assert.equal((await lookup(parseLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=2'))).title, 'Video title')
+  assert.equal((await lookup(parseLink('https://youtu.be/dQw4w9WgXcQ?feature=share'))).title, 'Video title')
+  assert.equal(reads, 2)
+  assert.equal(htmlReads, 1)
+})
+
+test('verified video cache has a fixed 200-entry limit', async () => {
+  let reads = 0
+  const lookup = createMetadataLookup({ async readJson(url) {
+    reads++
+    const watch = new URL(url).searchParams.get('url')
+    const id = new URL(watch).searchParams.get('v')
+    return { type: 'video', provider_name: 'YouTube', title: 'Video title', thumbnail_url: `https://i.ytimg.com/vi/${id}/hqdefault.jpg` }
+  } })
+  for (let i = 0; i <= 200; i++) {
+    const id = i.toString(36).padStart(11, 'a')
+    assert.equal((await lookup(parseLink(`https://www.youtube.com/watch?v=${id}`))).ok, true)
+  }
+  assert.equal(reads, 201)
+  assert.equal((await lookup(parseLink('https://youtu.be/aaaaaaaaaa0?feature=again'))).ok, true)
+  assert.equal(reads, 202)
+})
+
+test('mismatched video identity fails closed and HTML fallback shares deadline and wire budget', async () => {
+  const requested = 'https://youtu.be/dQw4w9WgXcQ?feature=shared'
+  let jsonOptions, htmlOptions
+  const lookup = createMetadataLookup({
+    async readJson(_url, options) {
+      jsonOptions = options
+      return { type: 'video', provider_name: 'YouTube', title: 'Wrong video', thumbnail_url: 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg' }
+    },
+    async readHtml(url, options) {
+      htmlOptions = options
+      assert.equal(url, requested)
+      return { url, contentType: 'text/html', html: '<title>Page metadata</title>' }
+    },
+  })
+  assert.deepEqual(await lookup(parseLink(requested)), { ok: true, kind: 'web', title: 'Page metadata' })
+  assert.equal(htmlOptions.signal, jsonOptions.signal)
+  assert.equal(htmlOptions.budget, jsonOptions.budget)
+  const noFallbackTitle = createMetadataLookup({
+    async readJson() { return { code: 0, data: { bvid: 'BV0000000000', title: 'Wrong video' } } },
+    async readHtml(url) { return { url, contentType: 'text/html', html: '<title>Access denied</title>' } },
+  })
+  assert.deepEqual(await noFallbackTitle(parseLink('https://www.bilibili.com/video/BV1N7DCBtEkh/')), { ok: false, error: 'unavailable' })
+})
+
+test('transport MIME is passed through so XHTML cannot be interpreted as HTML', async () => {
+  const lookup = createMetadataLookup({
+    async readHtml(url) { return { url, contentType: 'application/xhtml+xml', html: '<head><title>Should not trust</title></head>' } },
+  })
+  assert.deepEqual(await lookup(parseLink('https://example.com/xhtml')), { ok: false, error: 'unavailable' })
+})
+
+test('per-plugin DNS config is volatile, defaults off and registers scoped reset handling', async () => {
+  assert.equal(Config({}).cloudflareDnsFallback.get(), false)
+  assert.equal(Config({ cloudflareDnsFallback: true }).cloudflareDnsFallback.get(), true)
+  let event, route, disposed = false
+  const cleanups = []
+  const ctx = {
+    on(name, handler) { assert.equal(name, 'loader/volatile-update'); event = handler; return () => {} },
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
+    webServer: { register(definition) { route = definition; return () => { disposed = true } } },
+    connection: { admit: () => owner },
+  }
+  apply(ctx, Config({}))
+  assert.equal(typeof event, 'function')
+  event([['other']])
+  event([['cloudflareDnsFallback']])
+  assert.equal(route.path, '/feishu-link-preview')
+  assert.equal((await invoke(route.handler, 'https://example.com/', 'HEAD')).statusCode, 200)
+  for (const cleanup of cleanups.reverse()) cleanup()
+  assert.equal(disposed, true)
 })
