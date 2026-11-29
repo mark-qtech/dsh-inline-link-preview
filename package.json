@@ -1,6 +1,6 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.5.0-beta.4",
+  "version": "0.5.0-beta.5",
   "description": "Preview a pasted link as an inline title in the DeepSeek Harness composer. Supports Feishu/Lark, GitHub, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Bilibili, Vimeo, Spotify, Reddit, WeChat articles and public webpages; copy or send the URL.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",

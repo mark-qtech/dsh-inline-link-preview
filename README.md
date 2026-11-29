@@ -6,6 +6,6 @@
 - **极速轻量直连与边界**：包含客户端 0ms 瞬时缓存、目标站 HTTP/2 连接池、`</head>` 早停截断、流式解压、HTTP/2 DoH 复用与轻量官方元数据接口；本机直接请求目标站点，不使用浏览器 Cookie，不经过第三方预览中转，也不附带正文。粘贴公开网页时目标站可能看到网络出口、路径和查询参数；遇登录墙、验证码或纯前端渲染时将保留可编辑网址。
 - **智能备用公共 DNS（默认开启）**：仅当系统 DNS 返回 `198.18.0.0/15` 保留假 IP 且无 IPv6 时启用——HTTPS 并发择优查询阿里 DNS（`223.5.5.5`）与 Cloudflare（`1.1.1.1`），普通 HTTP 仅查询 Cloudflare，只发送域名（不含路径和参数）。可在下方设置随时一键关闭。
 
-> 当前已发布 Beta 版本为 `0.5.0-beta.4`，安装命令：`dsh plugin --profile desktop add dsh-inline-link-preview@0.5.0-beta.4`。
+> 当前已发布 Beta 版本为 `0.5.0-beta.5`，安装命令：`dsh plugin --profile desktop add dsh-inline-link-preview@0.5.0-beta.5`。
 
 [完整使用与技术指南](https://github.com/mark-qtech/dsh-inline-link-preview/blob/main/docs/GUIDE.md) · [MIT 许可证](https://github.com/mark-qtech/dsh-inline-link-preview/blob/main/LICENSE)
