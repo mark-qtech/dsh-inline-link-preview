@@ -23,6 +23,7 @@ const validPages = [
   ['standard YouTube watch', watch, ytPage],
   ['bare YouTube host', `https://youtube.com/watch?v=${ytId}`, ytPage],
   ['mobile YouTube host', `https://m.youtube.com/watch?v=${ytId}`, ytPage],
+  ['YouTube Music watch', `https://music.youtube.com/watch?v=${ytId}`, ytPage],
   ['case-insensitive scheme/host and explicit default port', `HTTPS://WWW.YOUTUBE.COM:443/watch?v=${ytId}`, ytPage],
   ['watch with ignored query and fragment', `${watch}&feature=share&url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc&token=secret#frag?x=secret`, ytPage],
   ['watch with percent-encoded spaces in ignored value', `${watch}&q=sky%20and%20sea`, ytPage],
@@ -31,6 +32,7 @@ const validPages = [
   ['YouTube Shorts with one trailing slash', `https://youtube.com/shorts/${ytId}/?si=abc#details`, ytPage],
   ['YouTube Shorts trailing slash without query', `https://youtube.com/shorts/${ytId}/`, ytPage],
   ['mobile Shorts', `https://m.youtube.com/shorts/${ytId}?feature=share`, ytPage],
+  ['YouTube Live', `https://www.youtube.com/live/${ytId}?si=live`, ytPage],
   ['YouTube share', `https://youtu.be/${ytId}?t=42&si=xyz#comments`, ytPage],
   ['YouTube share with one trailing slash', `https://youtu.be/${ytId}/?t=42&si=xyz#comments`, ytPage],
   ['YouTube share trailing slash without query', `https://youtu.be/${ytId}/`, ytPage],
@@ -39,12 +41,29 @@ const validPages = [
     metadataUrl: 'https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dabc_123-XYZ&format=json',
   }],
   ['Bilibili page', bili, bvPage],
+  ['mobile Bilibili page', `https://m.bilibili.com/video/${bvId}`, bvPage],
+  ['Bilibili av link', 'https://www.bilibili.com/video/av123456', {
+    provider: 'bilibili', id: 'av123456',
+    metadataUrl: 'https://api.bilibili.com/x/web-interface/view?aid=123456',
+  }],
+  ['mobile Bilibili uppercase AV link', 'https://m.bilibili.com/video/AV170001/?from=search', {
+    provider: 'bilibili', id: 'av170001',
+    metadataUrl: 'https://api.bilibili.com/x/web-interface/view?aid=170001',
+  }],
   ['Bilibili share with one trailing slash', `${bili}/?p=2&share_source=copy_web#comments`, bvPage],
   ['Bilibili trailing slash without query', `${bili}/`, bvPage],
   ['bare Bilibili host, port, query and fragment', `HTTPS://BILIBILI.COM:443/video/${bvId}?p=2&share_source=copy_web&access_token=secret#comments`, bvPage],
   ['Bilibili retains ID letter case', 'https://www.bilibili.com/video/BVaBcDeFgH01', {
     provider: 'bilibili', id: 'BVaBcDeFgH01',
     metadataUrl: 'https://api.bilibili.com/x/web-interface/view?bvid=BVaBcDeFgH01',
+  }],
+  ['Vimeo video page', 'https://vimeo.com/76979871', {
+    provider: 'vimeo', id: '76979871',
+    metadataUrl: 'https://vimeo.com/api/oembed.json?url=https%3A%2F%2Fvimeo.com%2F76979871',
+  }],
+  ['Vimeo www with trailing slash and query', 'https://www.vimeo.com/76979871/?share=copy#t=10s', {
+    provider: 'vimeo', id: '76979871',
+    metadataUrl: 'https://vimeo.com/api/oembed.json?url=https%3A%2F%2Fvimeo.com%2F76979871',
   }],
 ]
 for (const [name, input, expected] of validPages) {
@@ -62,15 +81,16 @@ test('reject non-strings, invalid URL syntax, unsafe authority and unapproved ho
     `http://www.youtube.com/watch?v=${ytId}`, `ftp://youtube.com/watch?v=${ytId}`,
     `https://www.youtube.com.evil.invalid/watch?v=${ytId}`,
     `https://youtube.com.evil.invalid/watch?v=${ytId}`,
-    `https://evil-youtube.com/watch?v=${ytId}`, `https://music.youtube.com/watch?v=${ytId}`,
+    `https://evil-youtube.com/watch?v=${ytId}`, `https://music.youtube.com/shorts/${ytId}`,
     `https://youtu.be.evil.invalid/${ytId}`, `https://evil.invalid@youtu.be/${ytId}`,
     `https://user:password@www.youtube.com/watch?v=${ytId}`,
     `https://@www.youtube.com/watch?v=${ytId}`, `https://youtube.com@evil.invalid/watch?v=${ytId}`,
     `https://www.youtube.com:444/watch?v=${ytId}`, `https://www.youtube.com:0443/watch?v=${ytId}`,
     `https://www.youtube.com:/watch?v=${ytId}`, `https://youtube.com./watch?v=${ytId}`,
     `https://www.%79outube.com/watch?v=${ytId}`, `https://youtube。com/watch?v=${ytId}`,
-    `https://m.bilibili.com/video/${bvId}`, `https://bilibili.com.evil.invalid/video/${bvId}`,
+    `https://live.bilibili.com/video/${bvId}`, `https://bilibili.com.evil.invalid/video/${bvId}`,
     `https://user@bilibili.com/video/${bvId}`, `https://bilibili.com:8443/video/${bvId}`,
+    'https://vimeo.com/0', 'https://vimeo.com/channels/staffpicks/76979871', 'https://vimeo.com.evil.invalid/76979871',
     `${watch}&foo=<script>`, `${watch}&foo=\u0000`, `${watch}&foo=\u202e`,
     `${watch}&foo=%00`, `${watch}&foo=%0A`, `${watch}&foo=%E2%80%AE`,
     `${watch}&foo=%`, `${watch}&foo=%GG`, `${watch}&foo=%C0%AF`, `${watch}&foo=%ED%A0%80`,
@@ -119,7 +139,8 @@ test('reject altered routes, normalized path tricks, unsupported IDs and extra p
     `https://www.bilibili.com/video/${bvId}%2fextra`,
     `https://www.bilibili.com/video/%42V1N7DCBtEkh`,
     `https://www.bilibili.com/%76ideo/${bvId}`,
-    'https://www.bilibili.com/video/av123456', 'https://www.bilibili.com/video/bv1N7DCBtEkh',
+    'https://www.bilibili.com/video/av0', 'https://www.bilibili.com/video/av0123',
+    'https://www.bilibili.com/video/bv1N7DCBtEkh',
     'https://www.bilibili.com/video/BV123456789', 'https://www.bilibili.com/video/BV12345678901',
     'https://www.bilibili.com/video/BV123456789_', 'https://www.bilibili.com/video/BV123456789-',
   ]
@@ -177,8 +198,12 @@ test('reject YouTube non-video, non-provider and thumbnail identity forgeries', 
   ]) assert.equal(extractVideoTitle(ytPage, invalid), null)
 })
 
-test('return Bilibili title only for code zero and the exact BVID', () => {
+test('return Bilibili title only for code zero and the exact BVID or AID', () => {
   assert.equal(extractVideoTitle(bvPage, bvData({ title: '小城 & 大海 🌊' })), '小城 & 大海 🌊')
+  const avPage = parseVideoPage('https://www.bilibili.com/video/av170001')
+  assert.equal(extractVideoTitle(avPage, { code: 0, data: { aid: 170001, title: 'AV 测试视频' } }), 'AV 测试视频')
+  assert.equal(extractVideoTitle(avPage, { code: 0, data: { aid: 170002, title: 'Wrong aid' } }), null)
+  assert.equal(extractVideoTitle(avPage, { code: 0, data: { aid: '170001', title: 'String aid' } }), null)
   for (const invalid of [
     { code: -404, data: { bvid: bvId, title: 'unavailable' } },
     { code: '0', data: { bvid: bvId, title: 'not zero number' } },
@@ -189,6 +214,18 @@ test('return Bilibili title only for code zero and the exact BVID', () => {
     { code: 0, data: { bvid: bvId, title: ['not a string'] } },
     { code: 0, data: Object.create({ bvid: bvId, title: 'inherited' }) },
   ]) assert.equal(extractVideoTitle(bvPage, invalid), null)
+})
+
+test('return Vimeo title only for Vimeo provider and matching video_id', () => {
+  const vimeoPage = parseVideoPage('https://vimeo.com/76979871')
+  assert.equal(extractVideoTitle(vimeoPage, { provider_name: 'Vimeo', video_id: 76979871, title: 'Vimeo Demo' }), 'Vimeo Demo')
+  assert.equal(extractVideoTitle(vimeoPage, { provider_name: 'Vimeo', video_id: '76979871', title: 'Vimeo Demo' }), 'Vimeo Demo')
+  for (const bad of [
+    { provider_name: 'Other', video_id: 76979871, title: 'Vimeo Demo' },
+    { provider_name: 'Vimeo', video_id: 999, title: 'Wrong' },
+    { provider_name: 'Vimeo', video_id: 76979871, title: '' },
+    Object.create({ provider_name: 'Vimeo', video_id: 76979871, title: 'Inherited' }),
+  ]) assert.equal(extractVideoTitle(vimeoPage, bad), null)
 })
 
 test('normalize dangerous title characters and enforce the 200-unit input cap', () => {

@@ -12,6 +12,7 @@ export function parseLink(text) {
       /\.(?:local|localhost|internal|intranet|lan|home|corp|test|example|invalid|onion|alt|arpa)$/i.test(host)) return null
 
   const feishu = /(?:^|\.)(?:feishu\.cn|larksuite\.com|larkoffice\.com)$/i.test(host)
+  const publicFeishuHost = /^(?:www\.|open\.)?(?:feishu\.cn|larksuite\.com|larkoffice\.com)$/i
   const wechat = host === 'mp.weixin.qq.com'
   const feishuSecret = /^(?:disposable_login_token|(?:user_|tenant_|app_)?access_token|refresh_token|id_token)$/i
   const webSecret = /^(?:x-amz-.+|x-goog-.+|(?:.*[_-])?(?:token|secret|signature|credential|password|ticket|sessionid|auth|jwt|sig)(?:[_-].*)?|api[_-]?key|access[_-]?key(?:id)?|authkey|passwd|oauth|code|sso|key|session)$/i
@@ -33,9 +34,34 @@ export function parseLink(text) {
     return url.href
   }
   if (feishu) {
-    const doc = /^\/(docx|wiki)\/[A-Za-z0-9_-]{8,128}\/?$/.exec(url.pathname)
-    if (url.protocol !== 'https:' || !doc) return null // never send another Feishu resource to the web reader
-    return { kind: doc[1], lookup: url.origin + url.pathname.replace(/\/$/, ''), ref: cleanShareRef() }
+    const space = /^\/wiki\/space\/([A-Za-z0-9][A-Za-z0-9_-]{3,64})\/?$/.exec(url.pathname)
+    if (space) {
+      if (url.protocol !== 'https:') return null
+      return { kind: 'wiki_space', lookup: url.origin + url.pathname.replace(/\/$/, ''), ref: cleanShareRef() }
+    }
+    const match = /^\/(docx|wiki|minutes|docs?|sheets?|base|bitable|app|slides?|mindnotes?|file|drive\/file|drive\/folder|folder)\/([A-Za-z0-9][A-Za-z0-9_-]{7,127})\/?$/.exec(url.pathname)
+    if (match) {
+      if (url.protocol !== 'https:') return null
+      const kindMap = {
+        docs: 'doc',
+        sheet: 'sheets',
+        bitable: 'base',
+        app: 'base',
+        slide: 'slides',
+        mindnotes: 'mindnote',
+        'drive/file': 'file',
+        'drive/folder': 'folder',
+      }
+      const kind = kindMap[match[1]] ?? match[1]
+      return { kind, lookup: url.origin + url.pathname.replace(/\/$/, ''), ref: cleanShareRef() }
+    }
+    const todo = /^\/client\/todo\/(task|tasklist)\/?$/.exec(url.pathname)
+    if (todo) {
+      const guid = url.searchParams.get('guid')
+      if (url.protocol !== 'https:' || !guid || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,64}$/.test(guid)) return null
+      return { kind: todo[1], lookup: `${url.origin}/client/todo/${todo[1]}?guid=${encodeURIComponent(guid)}`, ref: cleanShareRef() }
+    }
+    if (!publicFeishuHost.test(host)) return null // never send enterprise tenant resources to the public web reader
   }
   if (wechat) {
     // Copied article links often carry temporary WeChat parameters. Only article identity goes on the wire.

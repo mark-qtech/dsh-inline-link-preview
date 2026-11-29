@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createDnsConfigController, createDnsConfigModel } from '../config-ui.js'
+import { createDnsConfigController, createDnsConfigModel, createDnsConfigStore, createDnsConfigUi } from '../config-ui.js'
 
 const m = createDnsConfigModel()
 const form = (value, revision = 1, mutate = async () => true, writable = true) => ({
@@ -271,6 +271,32 @@ test('draft messaging distinguishes never submitted from submitted but unconfirm
   assert.equal(m.draftKey(completed), undefined)
 })
 
+test('discard does not acknowledge a failed or pending submitted write', () => {
+  const { snapshot, state } = edited(false, true, 6)
+  const pending = m.begin(state, snapshot)
+  for (const uncertain of [m.finish(pending, snapshot, false), m.timeout(pending, snapshot, true)]) {
+    const reset = m.discard(uncertain, snapshot)
+    assert.equal(reset.draft, false)
+    assert.equal(reset.baseValue, false)
+    assert.equal(reset.baseRevision, 6)
+    assert.equal(reset.notice, 'notConfirmed')
+    assert.equal(reset.uncertain, true)
+    assert.equal(reset.pendingUnknown, uncertain.pendingUnknown)
+    assert.equal(m.dirty(reset), false)
+    assert.equal(m.canEdit(reset, snapshot), false)
+    assert.equal(m.canSave(reset, snapshot), false)
+    assert.equal(m.request(reset, snapshot), null)
+    if (reset.pendingUnknown) {
+      assert.equal(m.keepDraft(reset, snapshot).uncertain, true)
+      const settled = m.settleUnknown(reset, snapshot)
+      assert.equal(m.discard(settled, snapshot).uncertain, true)
+      assert.equal(m.keepDraft(settled, snapshot).uncertain, false)
+    } else {
+      assert.equal(m.keepDraft(reset, snapshot).uncertain, false)
+    }
+  }
+})
+
 test('discard conflict uses the last read snapshot locally even while read-only', () => {
   const { state } = edited(false, true, 1)
   for (const writable of [true, false]) {
@@ -487,4 +513,495 @@ test('a stale last-read revision cannot overwrite a concurrent Host change', asy
   assert.equal(hostValue, false)
   assert.equal(c.getState().notice, 'notConfirmed')
   c.dispose()
+})
+
+const hostState = (value, revision = 1, writable = true) => ({
+  status: 'ready', writable, value: { cloudflareDnsFallback: value }, revision,
+})
+
+// This is a deliberately small test double for the shared form contract, not a
+// React or DOM renderer. The store's subscription outlives page subscriptions.
+function sharedForm(initial, mutate = async () => true) {
+  let state = initial, providerDisposes = 0
+  const listeners = new Set()
+  return {
+    getSnapshot: () => state,
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    mutate(ops, revision) { return mutate(ops, revision) },
+    update(next) { state = next; for (const listener of [...listeners]) listener() },
+    listenerCount: () => listeners.size,
+    dispose() { providerDisposes++ },
+    providerDisposes: () => providerDisposes,
+  }
+}
+
+function storeFor(form, time = clock()) {
+  return createDnsConfigStore({ form, schedule: time.schedule, cancel: time.cancel })
+}
+
+test('discard after false, throw, or rejection requires an explicit current-snapshot review', async () => {
+  for (const result of ['false', 'throw', 'reject']) {
+    const calls = []
+    const f = sharedForm(hostState(false, 40), (ops, revision) => {
+      calls.push({ ops, revision })
+      if (result === 'throw') throw new Error('transport exception')
+      if (result === 'reject') return Promise.reject(new Error('transport rejected'))
+      return false
+    })
+    const store = storeFor(f)
+    assert.equal(store.set(true), true)
+    await flush()
+    let view = store.getSnapshot()
+    assert.equal(view.state.submitted, true)
+    assert.equal(view.state.notice, 'notConfirmed')
+    assert.equal(view.state.uncertain, true)
+    assert.equal(view.state.pendingUnknown, false)
+    // A failed response cannot prove that the Host did not apply the request.
+    f.update(hostState(true, 41))
+    assert.equal(store.getSnapshot().conflict, true)
+    store.discard()
+    view = store.getSnapshot()
+    assert.equal(view.state.draft, true)
+    assert.equal(view.state.baseRevision, 41)
+    assert.equal(view.dirty, false)
+    assert.equal(view.state.uncertain, true)
+    assert.equal(view.state.notice, 'notConfirmed')
+    assert.equal(view.editable, false)
+    assert.equal(store.set(false, view.host, view.state.draft), false)
+    assert.equal(store.save(), false)
+    store.keepDraft() // Missing displayed facts must not clear uncertainty.
+    assert.equal(store.getSnapshot().state.uncertain, true)
+    assert.equal(calls.length, 1)
+
+    // An old screen's acknowledgement cannot approve an unseen revision.
+    const stale = view
+    f.update(hostState(true, 42))
+    assert.equal(store.review(stale.host, stale.state.draft), false)
+    store.keepDraft(stale.host, stale.state.draft)
+    view = store.getSnapshot()
+    assert.equal(view.state.uncertain, true)
+    assert.equal(view.editable, false)
+    if (result === 'throw') store.keepDraft(view.host, view.state.draft)
+    else assert.equal(store.review(view.host, view.state.draft), true)
+    assert.equal(store.getSnapshot().state.uncertain, false)
+    assert.equal(store.getSnapshot().state.notice, undefined)
+    assert.equal(store.getSnapshot().editable, true)
+    assert.equal(calls.length, 1)
+    assert.equal(store.set(false), true)
+    await flush()
+    assert.deepEqual(calls, [
+      { ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: true }], revision: 40 },
+      { ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: false }], revision: 42 },
+    ])
+    store.dispose()
+  }
+})
+
+test('discard before or after late settlement cannot bypass pending or uncertain barriers', async () => {
+  for (const result of [true, false, 'reject']) {
+    const time = clock(), wait = deferred(), calls = []
+    const f = sharedForm(hostState(false, 8), (ops, revision) => {
+      calls.push({ ops, revision })
+      return wait.promise
+    })
+    const store = storeFor(f, time)
+    assert.equal(store.set(true), true)
+    time.tick(10_000)
+    f.update(hostState(true, 9))
+    store.discard()
+    let view = store.getSnapshot()
+    assert.equal(view.state.draft, true)
+    assert.equal(view.state.pendingUnknown, true)
+    assert.equal(view.state.uncertain, true)
+    assert.equal(view.state.notice, 'notConfirmed')
+    assert.equal(view.editable, false)
+    store.keepDraft()
+    assert.equal(store.review(view.host, view.state.draft), false)
+    assert.equal(store.getSnapshot().state.uncertain, true)
+    assert.equal(store.set(false), false)
+    assert.equal(store.save(), false)
+    assert.equal(calls.length, 1)
+
+    if (result === 'reject') wait.reject(new Error('late rejection'))
+    else wait.resolve(result)
+    await flush()
+    view = store.getSnapshot()
+    assert.equal(view.state.pendingUnknown, false)
+    assert.equal(view.state.uncertain, true)
+    assert.equal(view.state.notice, 'notConfirmed')
+    store.discard()
+    view = store.getSnapshot()
+    assert.equal(view.state.uncertain, true)
+    assert.equal(view.state.notice, 'notConfirmed')
+    assert.equal(view.editable, false)
+    assert.equal(store.set(false), false)
+    assert.equal(store.save(), false)
+    assert.equal(calls.length, 1)
+    assert.equal(store.review(view.host, view.state.draft), true)
+    assert.equal(store.getSnapshot().state.uncertain, false)
+    assert.equal(calls.length, 1)
+    store.dispose()
+  }
+})
+
+test('read-only discard preserves uncertainty; review is read-only and never writes', async () => {
+  const calls = []
+  const f = sharedForm(hostState(false, 1), async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  assert.equal(store.set(true), true)
+  await flush()
+  f.update({ status: 'loading' })
+  const unknown = store.getSnapshot()
+  store.discard()
+  assert.equal(store.getSnapshot().state, unknown.state)
+  assert.equal(store.getSnapshot().state.uncertain, true)
+  assert.equal(store.review(unknown.host, unknown.state.draft), false)
+  f.update(hostState(true, 2, false))
+  store.discard()
+  let view = store.getSnapshot()
+  assert.equal(view.state.draft, true)
+  assert.equal(view.state.baseRevision, 2)
+  assert.equal(view.state.uncertain, true)
+  assert.equal(view.state.notice, 'notConfirmed')
+  assert.equal(view.editable, false)
+  assert.equal(store.set(false), false)
+  assert.equal(calls.length, 1)
+  assert.equal(store.review(view.host, view.state.draft), true)
+  view = store.getSnapshot()
+  assert.equal(view.state.uncertain, false)
+  assert.equal(view.editable, false)
+  assert.equal(store.set(false), false)
+  assert.equal(store.save(), false)
+  assert.equal(calls.length, 1)
+  f.update(hostState(true, 3, true))
+  assert.equal(store.set(false), true)
+  await flush()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].revision, 3)
+  store.dispose()
+})
+
+test('page projection keeps the checkbox disabled after discard until a current review', async () => {
+  const calls = []
+  const f = sharedForm(hostState(false, 1), async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  const fakeReact = {
+    createElement(type, props, ...children) { return { type, props: props || {}, children: children.flat(Infinity) } },
+    useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot() },
+    useId() { return 'dns-disclosure' },
+  }
+  const { ConfigSlot } = createDnsConfigUi(name => {
+    assert.equal(name, 'react')
+    return fakeReact
+  })
+  function renderNodes() {
+    const slot = ConfigSlot({ view: 'page', store, t: key => key })
+    const root = slot.type(slot.props)
+    const nodes = []
+    function walk(node) {
+      if (!node || typeof node !== 'object') return
+      nodes.push(node)
+      for (const child of node.children) walk(child)
+    }
+    walk(root)
+    return nodes
+  }
+  assert.equal(store.set(true), true)
+  await flush()
+  f.update(hostState(true, 2))
+  store.discard()
+  let nodes = renderNodes()
+  const input = nodes.find(node => node.type === 'input')
+  assert.equal(input.props.disabled, true)
+  assert.equal(input.props.checked, true)
+  assert.equal(input.props['aria-describedby'], 'dns-disclosure')
+  assert.ok(nodes.some(node => node.props.id === 'dns-disclosure' && node.children.includes('disclosure')))
+  assert.ok(nodes.some(node => node.type === 'details'))
+  assert.ok(nodes.some(node => node.props.role === 'alert' && node.children.includes('notConfirmed')))
+  const staleReview = nodes.find(node => node.type === 'button' && node.children.includes('acknowledge'))
+  assert.ok(staleReview)
+  f.update(hostState(true, 3))
+  staleReview.props.onClick()
+  assert.equal(store.getSnapshot().state.uncertain, true)
+  nodes = renderNodes()
+  nodes.find(node => node.type === 'button' && node.children.includes('acknowledge')).props.onClick()
+  assert.equal(store.getSnapshot().state.uncertain, false)
+  assert.equal(calls.length, 1)
+  nodes = renderNodes()
+  assert.equal(nodes.find(node => node.type === 'input').props.disabled, false)
+  assert.ok(!nodes.some(node => node.props.role === 'alert' && node.children.includes('notConfirmed')))
+  store.dispose()
+})
+
+test('shared store caches snapshots and stays subscribed without a page', () => {
+  const f = sharedForm(hostState(false, 1)), store = storeFor(f)
+  assert.equal(f.listenerCount(), 1)
+  const initial = store.getSnapshot()
+  assert.deepEqual(initial.host, { kind: 'ready', value: false, revision: 1, writable: true })
+  assert.equal(store.getSnapshot(), initial)
+  let pageUpdates = 0
+  const unmount = store.subscribe(() => { pageUpdates++ })
+  f.update(hostState(false, 1))
+  assert.equal(store.getSnapshot(), initial)
+  assert.equal(pageUpdates, 0)
+  f.update(hostState(true, 2))
+  const next = store.getSnapshot()
+  assert.notEqual(next, initial)
+  assert.equal(next.state.draft, true)
+  assert.equal(pageUpdates, 1)
+  unmount()
+  unmount()
+  f.update(hostState(false, 3))
+  assert.equal(pageUpdates, 1)
+  assert.equal(f.listenerCount(), 1)
+  assert.equal(store.getSnapshot().host.revision, 3)
+  assert.equal(store.getSnapshot().state.draft, false)
+  store.dispose()
+  assert.equal(f.listenerCount(), 0)
+  assert.equal(f.providerDisposes(), 0)
+})
+
+test('switch sends one explicit set true or false with its last-read revision', async () => {
+  const calls = [], time = clock()
+  let f
+  f = sharedForm(hostState(false, 17), async (ops, revision) => {
+    calls.push({ ops, revision })
+    f.update(hostState(ops[0].value, revision + 1))
+    return true
+  })
+  const store = storeFor(f, time)
+  assert.equal(store.set(true), true)
+  assert.equal(store.set(true), false)
+  await flush()
+  assert.equal(store.getSnapshot().state.notice, 'saved')
+  assert.equal(store.getSnapshot().host.value, true)
+  assert.equal(store.set(false), true)
+  await flush()
+  assert.equal(store.getSnapshot().host.value, false)
+  assert.equal(store.getSnapshot().state.baseRevision, 19)
+  assert.deepEqual(calls, [
+    { ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: true }], revision: 17 },
+    { ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: false }], revision: 18 },
+  ])
+  assert.equal(time.pending(), 0)
+  store.dispose()
+})
+
+test('closing and reopening while a write is unresolved preserves the barrier across timeout', async () => {
+  const wait = deferred(), time = clock(), calls = []
+  const f = sharedForm(hostState(true, 1), (ops, revision) => { calls.push({ ops, revision }); return wait.promise })
+  const store = storeFor(f, time)
+  const unmount = store.subscribe(() => {})
+  assert.equal(store.set(false), true)
+  unmount()
+  assert.equal(f.listenerCount(), 1)
+  assert.equal(time.pending(), 1)
+  const reopen = store.subscribe(() => {})
+  assert.equal(store.getSnapshot().state.phase, 'saving')
+  assert.equal(store.set(true), false)
+  time.tick(10_000)
+  assert.equal(store.getSnapshot().state.pendingUnknown, true)
+  assert.equal(store.set(false), false)
+  store.keepDraft()
+  assert.equal(store.save(), false)
+  store.discard()
+  assert.equal(store.getSnapshot().state.draft, true)
+  assert.equal(store.getSnapshot().state.pendingUnknown, true)
+  assert.equal(store.set(false), false)
+  assert.deepEqual(calls, [{ ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: false }], revision: 1 }])
+  reopen()
+  wait.resolve(true)
+  await flush()
+  assert.equal(store.getSnapshot().state.pendingUnknown, false)
+  assert.equal(store.getSnapshot().state.uncertain, true)
+  assert.equal(store.getSnapshot().state.notice, 'notConfirmed')
+  assert.equal(calls.length, 1)
+  assert.equal(store.review(store.getSnapshot().host, true), true)
+  assert.equal(store.getSnapshot().state.uncertain, false)
+  assert.equal(calls.length, 1)
+  store.dispose()
+})
+
+test('a matching Host read confirms acceptance while no page is subscribed', async () => {
+  const wait = deferred(), time = clock(), calls = []
+  const f = sharedForm(hostState(false, 4), (ops, revision) => { calls.push({ ops, revision }); return wait.promise })
+  const store = storeFor(f, time)
+  const unmount = store.subscribe(() => {})
+  assert.equal(store.set(true), true)
+  unmount()
+  f.update(hostState(true, 5))
+  wait.resolve(true)
+  await flush()
+  assert.equal(store.getSnapshot().state.notice, 'saved')
+  assert.equal(store.getSnapshot().state.baseRevision, 5)
+  assert.equal(time.pending(), 0)
+  const reopen = store.subscribe(() => {})
+  assert.equal(store.getSnapshot().host.value, true)
+  assert.equal(store.set(true), false)
+  assert.equal(calls.length, 1)
+  reopen()
+  store.dispose()
+})
+
+test('late success, refusal, or rejection never retries or claims confirmation', async () => {
+  for (const result of [true, false, 'reject']) {
+    const wait = deferred(), time = clock(), calls = []
+    const f = sharedForm(hostState(false, 3), (ops, revision) => { calls.push({ ops, revision }); return wait.promise })
+    const store = storeFor(f, time)
+    assert.equal(store.set(true), true)
+    time.tick(10_000)
+    f.update(hostState(true, 4))
+    assert.equal(store.getSnapshot().state.pendingUnknown, true)
+    if (result === 'reject') wait.reject(new Error('connection lost'))
+    else wait.resolve(result)
+    await flush()
+    assert.equal(store.getSnapshot().state.pendingUnknown, false)
+    assert.equal(store.getSnapshot().state.notice, 'notConfirmed')
+    assert.equal(store.getSnapshot().state.uncertain, true)
+    assert.equal(store.save(), false)
+    assert.equal(calls.length, 1)
+    const current = store.getSnapshot()
+    assert.equal(store.review(current.host, current.state.draft), true)
+    assert.equal(store.getSnapshot().state.uncertain, false)
+    assert.equal(calls.length, 1)
+    store.dispose()
+  }
+})
+
+test('initial unknown, invalid, read-only, and unobservable forms never silently write false', async () => {
+  const calls = []
+  const f = sharedForm({ status: 'loading' }, async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  for (const value of [false, true, undefined, 'false']) assert.equal(store.set(value), false)
+  assert.equal(store.getSnapshot().state.draft, undefined)
+  f.update({ status: 'ready', value: {}, revision: 1, writable: true })
+  assert.equal(store.getSnapshot().host.kind, 'unavailable')
+  assert.equal(store.set(false), false)
+  f.update(hostState(true, 2, false))
+  assert.equal(store.getSnapshot().state.draft, true)
+  assert.equal(store.getSnapshot().editable, false)
+  assert.equal(store.set(false), false)
+  assert.equal(calls.length, 0)
+  f.update(hostState(true, 2))
+  assert.equal(store.set(false), true)
+  await flush()
+  assert.deepEqual(calls, [{ ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: false }], revision: 2 }])
+  assert.equal(store.getSnapshot().state.notice, 'notConfirmed')
+  store.dispose()
+
+  for (const bad of [undefined, { getSnapshot: () => hostState(false), mutate: () => calls.push('bad') },
+    { getSnapshot: () => hostState(false), subscribe() { throw new Error('no subscription') }, mutate: () => calls.push('bad') }]) {
+    const unavailable = storeFor(bad)
+    assert.equal(unavailable.getSnapshot().host.kind, 'unavailable')
+    assert.equal(unavailable.set(true), false)
+    assert.equal(unavailable.save(), false)
+    unavailable.dispose()
+  }
+  assert.equal(calls.length, 1)
+})
+
+test('a switch event from a stale render cannot write against an unseen revision', async () => {
+  const calls = []
+  const f = sharedForm(hostState(false, 1), async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  const displayed = store.getSnapshot()
+  f.update(hostState(false, 2))
+  assert.equal(store.set(true, displayed.host, displayed.state.draft), false)
+  assert.equal(calls.length, 0)
+  const current = store.getSnapshot()
+  assert.equal(store.set(true, current.host, current.state.draft), true)
+  await flush()
+  assert.deepEqual(calls, [{ ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: true }], revision: 2 }])
+  store.dispose()
+})
+
+test('a revision change during the switch event prevents an unreviewed write', async () => {
+  const calls = []
+  const f = sharedForm(hostState(false, 1), async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  let changed = false
+  const stop = store.subscribe(() => {
+    const snapshot = store.getSnapshot()
+    if (!changed && snapshot.dirty && snapshot.state.phase === 'idle') {
+      changed = true
+      f.update(hostState(false, 2))
+    }
+  })
+  assert.equal(store.set(true), false)
+  assert.equal(store.getSnapshot().conflict, true)
+  assert.equal(store.getSnapshot().state.draft, true)
+  assert.equal(calls.length, 0)
+  const reviewed = store.getSnapshot()
+  assert.equal(store.review(reviewed.host, reviewed.state.draft, true), true)
+  await flush()
+  assert.deepEqual(calls, [{ ops: [{ op: 'set', path: ['cloudflareDnsFallback'], value: true }], revision: 2 }])
+  stop()
+  store.dispose()
+})
+
+test('conflict recovery refuses a stale displayed revision and requires explicit retry', async () => {
+  const calls = []
+  const f = sharedForm(hostState(false, 10), async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  assert.equal(store.set(true), true)
+  await flush()
+  f.update(hostState(false, 11))
+  const displayed = store.getSnapshot()
+  assert.equal(displayed.conflict, true)
+  f.update(hostState(false, 12))
+  assert.equal(store.review(displayed.host, displayed.state.draft, true), false)
+  assert.equal(calls.length, 1)
+  assert.equal(store.getSnapshot().state.uncertain, true)
+  const current = store.getSnapshot()
+  assert.equal(store.review(current.host, current.state.draft, true), true)
+  await flush()
+  assert.deepEqual(calls.map(call => call.revision), [10, 12])
+  assert.equal(store.getSnapshot().state.notice, 'notConfirmed')
+  store.dispose()
+})
+
+test('a Host change during recovery prevents the rebase from immediately saving', async () => {
+  const calls = []
+  const f = sharedForm(hostState(false, 1), async (ops, revision) => { calls.push({ ops, revision }); return false })
+  const store = storeFor(f)
+  store.set(true)
+  await flush()
+  f.update(hostState(false, 2))
+  const displayed = store.getSnapshot()
+  let changed = false
+  const unmount = store.subscribe(() => {
+    const snapshot = store.getSnapshot()
+    if (!changed && snapshot.dirty && !snapshot.state.uncertain) {
+      changed = true
+      f.update(hostState(false, 3))
+    }
+  })
+  assert.equal(store.review(displayed.host, displayed.state.draft, true), false)
+  assert.equal(store.getSnapshot().conflict, true)
+  assert.equal(calls.length, 1)
+  unmount()
+  store.dispose()
+})
+
+test('plugin disposal unsubscribes only the store, cancels its timer, and ignores late results', async () => {
+  const wait = deferred(), time = clock(), f = sharedForm(hostState(false, 1), () => wait.promise)
+  const store = storeFor(f, time), seen = []
+  const unmount = store.subscribe(() => seen.push(store.getSnapshot()))
+  store.set(true)
+  unmount()
+  const viewAtDispose = store.getSnapshot(), count = seen.length
+  assert.equal(time.pending(), 1)
+  assert.equal(f.listenerCount(), 1)
+  store.dispose()
+  store.dispose()
+  assert.equal(time.pending(), 0)
+  assert.equal(f.listenerCount(), 0)
+  assert.equal(f.providerDisposes(), 0)
+  f.update(hostState(true, 2))
+  wait.resolve(true)
+  await flush()
+  assert.equal(store.getSnapshot(), viewAtDispose)
+  assert.equal(seen.length, count)
+  assert.equal(store.set(false), false)
+  assert.equal(store.save(), false)
 })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { IncomingMessage, ServerResponse, createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import test from 'node:test'
-import { apply, Config, createHandler, createMetadataLookup, parseLooseJson } from '../index.js'
+import { apply, Config, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
 import { parseLink } from '../link-policy.js'
 
 const doc = 'https://team.feishu.cn/docx/ExampleDoc0001'
@@ -971,8 +971,9 @@ test('transport MIME is passed through so XHTML cannot be interpreted as HTML', 
   assert.deepEqual(await lookup(parseLink('https://example.com/xhtml')), { ok: false, error: 'unavailable' })
 })
 
-test('per-plugin DNS config is volatile, defaults off and registers scoped reset handling', async () => {
-  assert.equal(Config({}).cloudflareDnsFallback.get(), false)
+test('per-plugin DNS config is volatile, defaults on and preserves explicit off/on choices', async () => {
+  assert.equal(Config({}).cloudflareDnsFallback.get(), true)
+  assert.equal(Config({ cloudflareDnsFallback: false }).cloudflareDnsFallback.get(), false)
   assert.equal(Config({ cloudflareDnsFallback: true }).cloudflareDnsFallback.get(), true)
   let event, route, disposed = false
   const cleanups = []
@@ -990,4 +991,169 @@ test('per-plugin DNS config is volatile, defaults off and registers scoped reset
   assert.equal((await invoke(route.handler, 'https://example.com/', 'HEAD')).statusCode, 200)
   for (const cleanup of cleanups.reverse()) cleanup()
   assert.equal(disposed, true)
+})
+
+test('web adapters pin exact endpoints, reuse verified cache, and map arXiv PDF without binary download', async () => {
+  let jsonReads = 0, htmlReads = 0
+  const lookup = createMetadataLookup({
+    publicDnsFallback: 'auto',
+    async readJson(url, options) {
+      jsonReads++
+      assert.equal(options.publicDnsFallback, 'auto')
+      assert.ok(options.dnsCache)
+      assert.ok(Object.isFrozen(options.budget))
+      if (url === 'https://crates.io/api/v1/crates/serde?include=') {
+        return { crate: { name: 'serde', default_version: '1.0.229' } }
+      }
+      if (url === 'https://huggingface.co/api/models/deepseek-ai/DeepSeek-R1') {
+        return { id: 'deepseek-ai/DeepSeek-R1', private: false }
+      }
+      throw Error('unexpected json url: ' + url)
+    },
+    async readHtml(url, options) {
+      htmlReads++
+      assert.equal(url, 'https://arxiv.org/abs/1706.03762')
+      assert.equal(options.allowUrl(new URL('https://arxiv.org/abs/1706.03762')), true)
+      assert.equal(options.allowUrl(new URL('https://arxiv.org/pdf/1706.03762.pdf')), false)
+      return { url, contentType: 'text/html', html: '<head><title>Attention Is All You Need</title></head>' }
+    },
+  })
+  assert.equal((await lookup(parseLink('https://crates.io/crates/serde?a=1'))).title, 'serde@1.0.229 - crates.io')
+  assert.equal((await lookup(parseLink('https://crates.io/crates/serde?b=2'))).title, 'serde@1.0.229 - crates.io')
+  assert.equal((await lookup(parseLink('https://huggingface.co/deepseek-ai/DeepSeek-R1?tab=files'))).title, 'deepseek-ai/DeepSeek-R1 · Hugging Face')
+  assert.equal((await lookup(parseLink('https://arxiv.org/pdf/1706.03762.pdf'))).title, 'Attention Is All You Need')
+  assert.equal((await lookup(parseLink('https://arxiv.org/html/1706.03762'))).title, 'Attention Is All You Need')
+  assert.equal(jsonReads, 2)
+  assert.equal(htmlReads, 1)
+
+  let pdfFallbackHtml = 0
+  const arxivFail = createMetadataLookup({
+    async readHtml(url) {
+      pdfFallbackHtml++
+      throw Error('abs unavailable: ' + url)
+    },
+  })
+  assert.deepEqual(await arxivFail(parseLink('https://arxiv.org/pdf/1706.03762.pdf')), { ok: false, error: 'unavailable' })
+  assert.equal(pdfFallbackHtml, 1, 'arXiv PDF must not fall back to fetching the PDF URL itself')
+})
+
+test('negative failures expire after 15 seconds for quick retry', async t => {
+  let now = 1_000_000, reads = 0
+  t.mock.method(Date, 'now', () => now)
+  const lookup = createMetadataLookup({
+    async readHtml(url) {
+      reads++
+      if (reads === 1) throw Error('transient failure')
+      return { url, contentType: 'text/html', html: '<title>Recovered</title>' }
+    },
+  })
+  const target = parseLink('https://example.com/flaky')
+  assert.deepEqual(await lookup(target), { ok: false, error: 'unavailable' })
+  now += 14_999
+  assert.deepEqual(await lookup(target), { ok: false, error: 'unavailable' })
+  assert.equal(reads, 1)
+  now += 1
+  assert.equal((await lookup(target)).title, 'Recovered')
+  assert.equal(reads, 2)
+})
+
+test('feishuInspectCommand builds minutes, wiki space, task, and drive commands with strict identity checks', () => {
+  const minutesSpec = feishuInspectCommand('https://team.feishu.cn/minutes/obcnExampleMinute000001')
+  assert.deepEqual(minutesSpec.args, [
+    'minutes', 'minutes', 'get', '--minute-token=obcnExampleMinute000001', '--as', 'user', '--format', 'json',
+  ])
+  assert.equal(minutesSpec.extractTitle({
+    minute: { token: 'obcnExampleMinute000001', title: ' Weekly Sync ' },
+  }), 'Weekly Sync')
+  assert.equal(minutesSpec.extractTitle({
+    minute: { token: 'other_token_123456', title: 'Forged' },
+  }), '')
+
+  const spaceSpec = feishuInspectCommand('https://team.feishu.cn/wiki/space/7123456789012345678')
+  assert.deepEqual(spaceSpec.args, [
+    'wiki', 'spaces', 'get', '--space-id=7123456789012345678', '--lang', 'zh', '--as', 'user', '--format', 'json',
+  ])
+  assert.equal(spaceSpec.extractTitle({
+    space: { space_id: '7123456789012345678', name: ' Team Knowledge Base ' },
+  }), 'Team Knowledge Base')
+  assert.equal(spaceSpec.extractTitle({
+    space: { space_id: '9999999999999999999', name: 'Wrong Space' },
+  }), '')
+
+  const taskSpec = feishuInspectCommand('https://applink.feishu.cn/client/todo/task?guid=e297ddff-06ca-4166-b917-4ce57cd3a7a0')
+  assert.deepEqual(taskSpec.args, [
+    'task', 'tasks', 'get', '--task-guid=e297ddff-06ca-4166-b917-4ce57cd3a7a0', '--as', 'user', '--format', 'json',
+  ])
+  assert.equal(taskSpec.extractTitle({
+    task: { guid: 'e297ddff-06ca-4166-b917-4ce57cd3a7a0', summary: ' Ship release ' },
+  }), 'Ship release')
+  assert.equal(taskSpec.extractTitle({
+    task: { guid: 'different-guid', summary: 'Wrong Task' },
+  }), '')
+
+  const tasklistSpec = feishuInspectCommand('https://applink.feishu.cn/client/todo/tasklist?guid=d300a75f-c56a-4be9-80d1-e47653028ceb')
+  assert.deepEqual(tasklistSpec.args, [
+    'task', 'tasklists', 'get', '--tasklist-guid=d300a75f-c56a-4be9-80d1-e47653028ceb', '--as', 'user', '--format', 'json',
+  ])
+  assert.equal(tasklistSpec.extractTitle({
+    tasklist: { guid: 'd300a75f-c56a-4be9-80d1-e47653028ceb', name: ' Q4 Roadmap ' },
+  }), 'Q4 Roadmap')
+  assert.equal(tasklistSpec.extractTitle({
+    tasklist: { guid: 'different-list', name: 'Wrong List' },
+  }), '')
+
+  for (const [segment, expectedType] of [
+    ['docs', 'doc'],
+    ['sheet', 'sheet'],
+    ['app', 'bitable'],
+    ['slide', 'slides'],
+    ['mindnotes', 'mindnote'],
+    ['folder', 'folder'],
+  ]) {
+    const spec = feishuInspectCommand(`https://team.feishu.cn/${segment}/ExampleToken123456`)
+    assert.deepEqual(spec.args, [
+      'drive', '+inspect', '--url', 'ExampleToken123456', '--type', expectedType, '--as', 'user', '--format', 'json',
+    ], segment)
+  }
+
+  for (const segment of ['sheets', 'base', 'bitable', 'slides', 'file', 'drive/file', 'drive/folder']) {
+    const rawUrl = `https://team.feishu.cn/${segment}/ExampleToken123456`
+    assert.deepEqual(feishuInspectCommand(rawUrl).args, [
+      'drive', '+inspect', '--url', rawUrl, '--as', 'user', '--format', 'json',
+    ], segment)
+  }
+})
+
+test('createMetadataLookup routes Feishu minutes via inspectDocument, caps inflight, and blocks public redirect upgrade', async () => {
+  const inspected = []
+  let releasePending = []
+  const lookup = createMetadataLookup({
+    async inspectDocument(url) {
+      inspected.push(url)
+      if (url.endsWith('/obcnExampleMinute000001')) return 'Weekly Design Sync'
+      return await new Promise(resolve => releasePending.push(() => resolve('Held Doc')))
+    },
+    async readHtml(_url, options) {
+      // Redirecting from a public page to any Feishu resource must be blocked.
+      assert.equal(options.allowUrl(new URL('https://team.feishu.cn/minutes/obcnExampleMinute000001')), false)
+      assert.equal(options.allowUrl(new URL('https://team.feishu.cn/wiki/space/7123456789012345678')), false)
+      assert.equal(options.allowUrl(new URL('https://applink.feishu.cn/client/todo/task?guid=e297ddff-06ca-4166-b917-4ce57cd3a7a0')), false)
+      assert.equal(options.allowUrl(new URL('https://team.feishu.cn/sheets/ExampleToken123456')), false)
+      return { url: 'https://example.com/safe', contentType: 'text/html', html: '<title>Safe Page</title>' }
+    },
+  })
+
+  const minutesTarget = parseLink('https://team.feishu.cn/minutes/obcnExampleMinute000001')
+  assert.deepEqual(await lookup(minutesTarget), { ok: true, kind: 'minutes', title: 'Weekly Design Sync' })
+  assert.deepEqual(inspected, ['https://team.feishu.cn/minutes/obcnExampleMinute000001'])
+  assert.equal((await lookup(parseLink('https://example.com/safe'))).title, 'Safe Page')
+
+  // Enforce MAX_FEISHU_INFLIGHT (2) across minutes/sheets without starving public lookups.
+  const hold1 = lookup(parseLink('https://team.feishu.cn/minutes/PendingMinuteToken1'))
+  const hold2 = lookup(parseLink('https://team.feishu.cn/sheets/PendingSheetToken2'))
+  const third = await lookup(parseLink('https://team.feishu.cn/minutes/ThirdMinuteToken3'))
+  assert.deepEqual(third, { ok: false, error: 'busy' })
+  for (const release of releasePending) release()
+  assert.equal((await hold1).title, 'Held Doc')
+  assert.equal((await hold2).title, 'Held Doc')
 })

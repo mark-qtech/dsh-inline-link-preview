@@ -3,14 +3,15 @@ import { access } from 'node:fs/promises'
 import { runFeishuProcess } from './feishu-process.js'
 import z from '@deepseek-ai/schemastery'
 import { parseLink } from './link-policy.js'
-import { createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from './public-fetch.js'
+import { createDnsCache, createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from './public-fetch.js'
 import { parseNpmPage, extractNpmTitle } from './npm-adapter.js'
 import { parseVideoPage, extractVideoTitle } from './video-adapter.js'
+import { parseWebAdapter, extractWebAdapterTitle } from './web-adapter.js'
 import { extractPageTitle } from './title.js'
 
 const ROUTE = '/feishu-link-preview'
 const CACHE_TTL_MS = 10 * 60 * 1000
-const FAILURE_TTL_MS = 60 * 1000
+const FAILURE_TTL_MS = 15 * 1000
 const MAX_CACHE_ENTRIES = 200
 const INSPECT_TIMEOUT_MS = 8000
 const ADAPTER_TIMEOUT_MS = 8000 // one deadline across registry lookup and optional HTML fallback
@@ -31,11 +32,14 @@ let cliPathPromise
 
 export const inject = ['webServer', 'connection']
 // Volatile settings are visible to the host configuration form without a remount.
-// Never infer privacy consent from environment variables or another profile.
+// Defaulting to true helps fake-IP networks work out of the box without overwriting explicit choices.
 export const Config = z.object({
-  cloudflareDnsFallback: z.boolean().default(false).volatile(),
+  cloudflareDnsFallback: z.boolean().default(true).volatile(),
 })
-const isDoc = kind => kind === 'docx' || kind === 'wiki'
+const FEISHU_KINDS = new Set([
+  'docx', 'wiki', 'wiki_space', 'minutes', 'doc', 'sheets', 'base', 'slides', 'mindnote', 'file', 'folder', 'task', 'tasklist',
+])
+const isDoc = kind => FEISHU_KINDS.has(kind)
 
 // Validate every public redirect before connecting. Never upgrade an anonymous lookup into a
 // credentialed Feishu call or follow GitHub/WeChat into a login/verification flow.
@@ -101,14 +105,93 @@ export function parseLooseJson(text) {
   return null
 }
 
+export function feishuInspectCommand(url) {
+  let parsedUrl = null
+  try { parsedUrl = new URL(url) } catch {}
+  const pathname = parsedUrl ? parsedUrl.pathname.replace(/\/$/, '') : ''
+
+  const minutesMatch = /^\/minutes\/([A-Za-z0-9][A-Za-z0-9_-]{7,127})$/.exec(pathname)
+  if (minutesMatch) {
+    const token = minutesMatch[1]
+    return {
+      args: ['minutes', 'minutes', 'get', `--minute-token=${token}`, '--as', 'user', '--format', 'json'],
+      extractTitle(data) {
+        const item = data?.minute
+        if (!item || typeof item !== 'object' || Array.isArray(item) || item.token !== token) return ''
+        return typeof item.title === 'string' ? item.title.trim() : ''
+      },
+    }
+  }
+
+  const spaceMatch = /^\/wiki\/space\/([A-Za-z0-9][A-Za-z0-9_-]{3,64})$/.exec(pathname)
+  if (spaceMatch) {
+    const spaceId = spaceMatch[1]
+    return {
+      args: ['wiki', 'spaces', 'get', `--space-id=${spaceId}`, '--lang', 'zh', '--as', 'user', '--format', 'json'],
+      extractTitle(data) {
+        const space = data?.space
+        if (!space || typeof space !== 'object' || Array.isArray(space) || space.space_id !== spaceId) return ''
+        return typeof space.name === 'string' ? space.name.trim() : ''
+      },
+    }
+  }
+
+  const todoMatch = /^\/client\/todo\/(task|tasklist)$/.exec(pathname)
+  if (todoMatch && parsedUrl) {
+    const guid = parsedUrl.searchParams.get('guid') ?? ''
+    if (/^[A-Za-z0-9][A-Za-z0-9_-]{7,64}$/.test(guid)) {
+      if (todoMatch[1] === 'task') {
+        return {
+          args: ['task', 'tasks', 'get', `--task-guid=${guid}`, '--as', 'user', '--format', 'json'],
+          extractTitle(data) {
+            const task = data?.task
+            if (!task || typeof task !== 'object' || Array.isArray(task) || task.guid !== guid) return ''
+            return typeof task.summary === 'string' ? task.summary.trim() : ''
+          },
+        }
+      }
+      return {
+        args: ['task', 'tasklists', 'get', `--tasklist-guid=${guid}`, '--as', 'user', '--format', 'json'],
+        extractTitle(data) {
+          const list = data?.tasklist
+          if (!list || typeof list !== 'object' || Array.isArray(list) || list.guid !== guid) return ''
+          return typeof list.name === 'string' ? list.name.trim() : ''
+        },
+      }
+    }
+  }
+
+  const aliasMatch = /^\/(docs|sheet|app|slide|mindnotes|folder)\/([A-Za-z0-9][A-Za-z0-9_-]{7,127})$/.exec(pathname)
+  if (aliasMatch) {
+    const typeMap = {
+      docs: 'doc',
+      sheet: 'sheet',
+      app: 'bitable',
+      slide: 'slides',
+      mindnotes: 'mindnote',
+      folder: 'folder',
+    }
+    return {
+      args: ['drive', '+inspect', '--url', aliasMatch[2], '--type', typeMap[aliasMatch[1]], '--as', 'user', '--format', 'json'],
+      extractTitle: data => typeof data?.title === 'string' ? data.title.trim() : '',
+    }
+  }
+
+  return {
+    args: ['drive', '+inspect', '--url', url, '--as', 'user', '--format', 'json'],
+    extractTitle: data => typeof data?.title === 'string' ? data.title.trim() : '',
+  }
+}
+
 async function inspectFeishu(url, signal) {
   signal?.throwIfAborted()
   const cli = await resolveCliPath()
   signal?.throwIfAborted()
+  const spec = feishuInspectCommand(url)
   // The public CLI launcher can itself wait on a native child. Killing just the
   // launcher may orphan that child, so abort releases subscribers but the
   // producer keeps its slot until the launched process closes naturally.
-  const stdout = await runFeishuProcess(cli, ['drive', '+inspect', '--url', url, '--as', 'user', '--format', 'json'], { signal })
+  const stdout = await runFeishuProcess(cli, spec.args, { signal })
   signal?.throwIfAborted()
 
   const parsed = parseLooseJson(stdout)
@@ -118,8 +201,7 @@ async function inspectFeishu(url, signal) {
     throw new Error(String(message))
   }
 
-  const data = parsed.data ?? {}
-  const title = typeof data.title === 'string' ? data.title.trim() : ''
+  const title = spec.extractTitle(parsed.data ?? {})
   if (!title) throw new Error('document title unavailable')
   return title
 }
@@ -129,7 +211,8 @@ async function inspectFeishu(url, signal) {
 export function createMetadataLookup({
   inspectDocument = inspectFeishu, readHtml = readPublicHtml, readJson = readPublicJson, publicDnsFallback = false,
 } = {}) {
-  const cache = new Map(), inflight = new Map(), verifiedNpm = new Map(), verifiedVideos = new Map()
+  const cache = new Map(), inflight = new Map(), verifiedNpm = new Map(), verifiedVideos = new Map(), verifiedWeb = new Map()
+  const dnsCache = createDnsCache()
   // Canceled jobs leave the joinable map immediately but retain capacity until their
   // underlying operation actually settles, even if a dependency ignores abort.
   const liveJobs = new Set()
@@ -181,7 +264,14 @@ export function createMetadataLookup({
     if (liveJobs.size >= MAX_INFLIGHT || (docJob && liveFeishuJobs.size >= MAX_FEISHU_INFLIGHT)) return { ok: false, error: 'busy' }
     let jobPublicDnsFallback
     try {
-      jobPublicDnsFallback = (typeof publicDnsFallback === 'function' ? publicDnsFallback() : publicDnsFallback) === true
+      const rawFallback = typeof publicDnsFallback === 'function' ? publicDnsFallback() : publicDnsFallback
+      jobPublicDnsFallback = rawFallback === 'auto'
+        ? 'auto'
+        : rawFallback === true
+          ? true
+          : rawFallback === 'cloudflare'
+            ? 'cloudflare'
+            : false
     } catch { return unavailable() }
     // A user-supplied getter can synchronously reenter lookup or reset.
     if (callerSignal?.aborted) return unavailable()
@@ -208,6 +298,7 @@ export function createMetadataLookup({
       const allowUrl = url => allowedHop(target.kind, url)
       const npm = target.kind === 'web' ? parseNpmPage(target.ref) : null
       const video = target.kind === 'web' ? parseVideoPage(target.ref) : null
+      const webAdapter = target.kind === 'web' && !npm && !video ? parseWebAdapter(target.ref) : null
       if (npm) {
         // Query/fragment variants can identify the same package and version. Reuse
         // only a previously verified registry result; HTML fallback stays page-specific.
@@ -227,15 +318,23 @@ export function createMetadataLookup({
         }
         if (verified) verifiedVideos.delete(video.metadataUrl)
       }
-      const signal = npm || video ? AbortSignal.any([job.controller.signal, AbortSignal.timeout(ADAPTER_TIMEOUT_MS)]) : job.controller.signal
-      const budget = npm || video ? createPublicBudget() : undefined
+      if (webAdapter) {
+        const verified = verifiedWeb.get(webAdapter.metadataUrl)
+        if (verified?.expiresAt > Date.now()) {
+          job.cacheExpiresAt = verified.expiresAt
+          return verified.title
+        }
+        if (verified) verifiedWeb.delete(webAdapter.metadataUrl)
+      }
+      const signal = npm || video || webAdapter ? AbortSignal.any([job.controller.signal, AbortSignal.timeout(ADAPTER_TIMEOUT_MS)]) : job.controller.signal
+      const budget = npm || video || webAdapter ? createPublicBudget() : undefined
       if (npm) {
         try {
           // Registry identity is constructed from validated components, never from page metadata.
           // Do not forward the user's query/fragment or follow redirects to another endpoint.
           const data = await readJson(npm.registryUrl, {
             allowUrl: url => url.href === npm.registryUrl,
-            publicDnsFallback: jobPublicDnsFallback, signal, budget,
+            publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache,
           })
           signal.throwIfAborted()
           const title = extractNpmTitle(npm, data)
@@ -258,7 +357,7 @@ export function createMetadataLookup({
           // The transport follows no redirects and never forwards the share query.
           const data = await readJson(video.metadataUrl, {
             allowUrl: url => url.href === video.metadataUrl,
-            publicDnsFallback: jobPublicDnsFallback, signal, budget,
+            publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache,
           })
           signal.throwIfAborted()
           const title = extractVideoTitle(video, data)
@@ -275,7 +374,41 @@ export function createMetadataLookup({
         }
         signal.throwIfAborted()
       }
-      const page = await readHtml(key, { allowUrl, publicDnsFallback: jobPublicDnsFallback, signal, budget })
+      if (webAdapter) {
+        try {
+          let title = null
+          if (webAdapter.mode === 'json') {
+            const data = await readJson(webAdapter.metadataUrl, {
+              allowUrl: url => url.href === webAdapter.metadataUrl,
+              publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache,
+            })
+            signal.throwIfAborted()
+            title = extractWebAdapterTitle(webAdapter, data)
+          } else if (webAdapter.mode === 'html') {
+            const page = await readHtml(webAdapter.metadataUrl, {
+              allowUrl: url => url.href === webAdapter.metadataUrl,
+              publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache, stopAfterHead: true,
+            })
+            signal.throwIfAborted()
+            title = extractPageTitle(page.html, 'web', page.contentType)
+          }
+          signal.throwIfAborted()
+          if (title) {
+            const expiresAt = Date.now() + CACHE_TTL_MS
+            verifiedWeb.set(webAdapter.metadataUrl, { title, expiresAt })
+            job.cacheExpiresAt = expiresAt
+            if (verifiedWeb.size > MAX_CACHE_ENTRIES) verifiedWeb.delete(verifiedWeb.keys().next().value)
+            return title
+          }
+        } catch {
+          // Non-HTML document targets (e.g. arXiv PDF) must not fall back to binary downloads.
+        }
+        signal.throwIfAborted()
+        if (webAdapter.mode === 'html') throw Error('adapter HTML unavailable')
+      }
+      const page = await readHtml(key, {
+        allowUrl, publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache, stopAfterHead: target.kind !== 'wechat',
+      })
       signal.throwIfAborted()
       return extractPageTitle(page.html, parseLink(String(page.url))?.kind ?? target.kind, page.contentType)
     }).then(title => {
@@ -313,6 +446,8 @@ export function createMetadataLookup({
     cache.clear()
     verifiedNpm.clear()
     verifiedVideos.clear()
+    verifiedWeb.clear()
+    dnsCache.clear()
     inflight.clear()
     // Snapshot first: abort listeners may synchronously start a new job.
     for (const job of [...liveJobs]) job.controller.abort()
@@ -378,9 +513,9 @@ export function createHandler(ctx, metadataFor = createMetadataLookup()) {
 }
 
 export function apply(ctx, config = Config({})) {
-  // Sample the owning profile's explicit, default-off choice for each new job.
+  // Sample the owning profile's DNS fallback choice (on by default) for each new job.
   const metadataFor = createMetadataLookup({
-    publicDnsFallback: () => config.cloudflareDnsFallback.get() === true,
+    publicDnsFallback: () => config.cloudflareDnsFallback.get() === true ? 'auto' : false,
   })
   ctx.on('loader/volatile-update', paths => {
     if (Array.isArray(paths) && paths.some(path => Array.isArray(path) && path[0] === 'cloudflareDnsFallback')) {

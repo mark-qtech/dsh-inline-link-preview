@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Inline link previews",
-    "description": "Paste one link in the composer to see an icon and its title in place. Copy and send keep the URL. Feishu/Lark docs and wikis need a signed-in lark-cli; public GitHub and npm pages, YouTube and Bilibili videos, WeChat articles and other webpages are requested anonymously on paste. If a title is unavailable, the URL stays editable."
+    "description": "Paste one link to show its icon and title fast in the composer; copying or sending keeps a URL. Supports Feishu/Lark (docs, wiki, minutes, sheets, tasks, etc.), WeChat, Bilibili, GitHub, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and public pages. Public pages are fetched directly on paste; sites may see the network address, path and query. Toggle smart fallback public DNS (on by default) here when the settings service is available."
   }
 }

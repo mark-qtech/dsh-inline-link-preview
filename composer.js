@@ -5,6 +5,12 @@ export function composer(require, parseLink, createDnsConfigUi) {
   const NS = 'feishuLinkPreview'
   const DNS_NS = 'linkPreviewDnsConfig'
   const CAPTURE = { capture: true }
+  const FEISHU_KINDS = new Set([
+    'docx', 'wiki', 'wiki_space', 'minutes', 'doc', 'sheets', 'base', 'slides', 'mindnote', 'file', 'folder', 'task', 'tasklist',
+  ])
+  const CLIENT_CACHE_MAX = 200
+  const PUBLIC_CACHE_TTL_MS = 10 * 60 * 1000
+  const FEISHU_CACHE_TTL_MS = 60 * 1000
 
   async function readTitle(url, signal) {
     const response = await fetch(`/feishu-link-preview?url=${encodeURIComponent(url)}`, {
@@ -14,6 +20,27 @@ export function composer(require, parseLink, createDnsConfigUi) {
     if (!response.ok) return ''
     const body = await response.json()
     return body?.ok === true && typeof body.title === 'string' ? body.title.trim().replace(/\s+/gu, ' ') : ''
+  }
+
+  function insertChip(api, start, end, pasteEnd, draftRev, ref, title, trailing) {
+    const caret = api.actions.captureInsertion()
+    if (caret.draftRev !== draftRev || caret.start !== pasteEnd || caret.end !== pasteEnd) return false
+    const inserted = api.session.bail(api.session, 'slash/input-insert-reference', {
+      span: { start, end, draftRev },
+      reference: { source: SOURCE, appearance: 'file', ref, clipboardText: ref, label: title },
+    }) === true
+    if (inserted && trailing) {
+      // The native chip leaves the caret before any pasted suffix and may add one ASCII space.
+      // Touch only our own separator/whitespace in this synchronous turn, never the text after it.
+      const chipEnd = start + 1, addedSpace = trailing[0] !== ' ', pos = api.actions.captureInsertion()
+      if (pos.draftRev === draftRev + 1 && pos.start === chipEnd + Number(addedSpace) && pos.end === pos.start) {
+        const finish = pos.end + trailing.length
+        api.actions.insertText(addedSpace ? trailing : '', {
+          start: addedSpace ? chipEnd : finish, end: finish, draftRev: pos.draftRev,
+        })
+      }
+    }
+    return inserted
   }
 
   // null leaves an ordinary paste to DSH. Otherwise the fallback URL is inserted synchronously.
@@ -27,6 +54,10 @@ export function composer(require, parseLink, createDnsConfigUi) {
     // Use editor offsets (a previous chip/quote counts as one), not indexOf in the expanded draft.
     const start = before.start + leading.length, end = start + link.ref.length, pasteEnd = end + trailing.length
     if (after.start !== pasteEnd || after.end !== pasteEnd) return Promise.resolve(false)
+    const cached = typeof api.cachedTitle === 'function' ? api.cachedTitle(link.lookup) : ''
+    if (cached) {
+      return Promise.resolve(insertChip(api, start, end, pasteEnd, after.draftRev, link.ref, cached, trailing))
+    }
     const span = { start, end, draftRev: after.draftRev }
     return (async () => {
       let title = ''
@@ -35,21 +66,7 @@ export function composer(require, parseLink, createDnsConfigUi) {
       const caret = api.actions.captureInsertion()
       if (caret.draftRev !== span.draftRev || caret.start !== pasteEnd || caret.end !== pasteEnd) return false
       if (!title) { api.unavailable(link.kind); return false }
-      const inserted = api.session.bail(api.session, 'slash/input-insert-reference', { span, reference: {
-        source: SOURCE, appearance: 'file', ref: link.ref, clipboardText: link.ref, label: title,
-      } }) === true
-      if (inserted && trailing) {
-        // The native chip leaves the caret before any pasted suffix and may add one ASCII space.
-        // Touch only our own separator/whitespace in this synchronous turn, never the text after it.
-        const chipEnd = start + 1, addedSpace = trailing[0] !== ' ', pos = api.actions.captureInsertion()
-        if (pos.draftRev === span.draftRev + 1 && pos.start === chipEnd + Number(addedSpace) && pos.end === pos.start) {
-          const finish = pos.end + trailing.length
-          api.actions.insertText(addedSpace ? trailing : '', {
-            start: addedSpace ? chipEnd : finish, end: finish, draftRev: pos.draftRev,
-          })
-        }
-      }
-      return inserted
+      return insertChip(api, start, end, pasteEnd, span.draftRev, link.ref, title, trailing)
     })()
   }
 
@@ -86,48 +103,90 @@ export function composer(require, parseLink, createDnsConfigUi) {
     const sessions = ctx.get('sessions')
     ctx.effect(() => ctx.locale.register(NS, {
       zh: {
-        document: '未读到飞书标题，已保留网址。请确认登录和文档权限，约一分钟后可重新粘贴。',
+        document: '未读到飞书标题，已保留网址。请确认登录和文档权限，稍后可重新粘贴。',
         publicPage: '未能读取公开标题，已保留网址，可照常发送。',
       },
       en: {
-        document: 'Title unavailable; the URL is unchanged. Check your lark-cli sign-in and document access, then paste again in a minute.',
+        document: 'Title unavailable; the URL is still here. Check your lark-cli sign-in and document access, then paste again shortly.',
         publicPage: 'No public title was available. The URL is still here and can be sent as usual.',
       },
     }), 'link-preview: paste feedback')
     const t = ctx.locale.bind(NS)
     ctx.effect(() => ctx.locale.register(DNS_NS, {
       zh: {
-        summaryDescription: '配置 Cloudflare 备用 DNS（默认关闭）',
-        summaryOn: '上次读取：Cloudflare 备用 DNS 已开启', summaryOff: '上次读取：Cloudflare 备用 DNS 已关闭',
-        disclosure: '默认关闭。开启后，仅当系统 DNS 对该域名的解析结果至少有一个 IPv4、没有 IPv6，且所有 IPv4 均位于 198.18.0.0/15 时，才会向 Cloudflare 查询域名，不含网址路径或查询参数；这可能绕过自定义 DNS。已发送的请求无法撤回，离开页面也不会取消已提交的保存。',
-        loading: '正在读取配置，暂无法确定开关状态。', unavailable: '无法读取配置，暂无法确定开关状态。',
-        currentOn: '上次读取的配置：开启（实际状态可能已变化）。', currentOff: '上次读取的配置：关闭（实际状态可能已变化）。',
-        label: '启用 Cloudflare 备用 DNS', unsaved: '此草稿尚未提交，未由本页面应用。', draftUnconfirmed: '此草稿已提交，但尚未确认最终配置。',
-        readOnly: '配置为只读，不能保存；可以在本页丢弃草稿。', conflict: '上次读取的配置已发生变化；请核对后保留或丢弃草稿。',
-        keepDraft: '核对上次读取并保留草稿', acknowledge: '确认已核对上次读取', discardDraft: '丢弃本地草稿',
-        save: '保存', saving: '正在提交保存…', confirming: '已提交，正在等待配置读取确认…',
-        notConfirmed: '未能确认是否保存；写入可能仍会完成，离开页面不会取消写入。请核对上次读取的配置后再决定是否重新保存。',
-        saved: '已保存，并已读取到对应配置。', stillPending: '先前保存尚未返回，本页暂不允许重试；离开页面不会取消请求。',
+        summaryDescription: '配置智能备用公共 DNS（默认开启）',
+        summaryOn: '上次读取：智能备用 DNS 已开启', summaryOff: '上次读取：智能备用 DNS 已关闭',
+        disclosure: '默认开启，可随时关闭。仅当系统 DNS 返回保留测试网段地址时启用备用公共 DNS：HTTPS 请求会同时择优查询阿里 DNS（223.5.5.5）与 Cloudflare（1.1.1.1），普通 HTTP 仅查询 Cloudflare。只发送域名（不含路径和参数），对方可见网络出口 IP；可能绕过系统自定义 DNS，已发出的请求无法撤回。更改后立即尝试保存，离开页面不会取消已提交的请求。',
+        conditionSummary: '何时会使用？', conditionDetail: '仅当系统 DNS 对该域名返回至少一个 IPv4、所有 IPv4 均位于 198.18.0.0/15 且没有 IPv6 时触发；常规网络环境不会联系备用 DNS。',
+        loading: '正在读取设置…', unavailable: '无法读取设置，暂不确定开关状态。',
+        currentOn: '上次读取：已开启（实际状态可能已变化）。', currentOff: '上次读取：已关闭（实际状态可能已变化）。',
+        label: '使用智能备用公共 DNS', unsaved: '此选择尚未提交。', draftUnconfirmed: '此选择已提交，但尚未确认。',
+        readOnly: '配置为只读，无法修改。', conflict: '配置已变化，请核对上次读取的状态。',
+        keepDraft: '保留我的选择', acknowledge: '已核对', discardDraft: '丢弃本地选择', reviewAndSave: '核对上次读取并重新保存我的选择',
+        save: '保存', saving: '正在保存…', confirming: '等待确认…',
+        notConfirmed: '尚未确认保存结果，写入可能仍会完成。请核对上次读取的状态后再决定是否重试。',
+        saved: '已保存。', stillPending: '先前保存尚未返回，暂不允许重试；离开页面不会取消请求。',
       },
       en: {
-        summaryDescription: 'Configure Cloudflare fallback DNS (off by default)',
-        summaryOn: 'Last read: Cloudflare fallback DNS on', summaryOff: 'Last read: Cloudflare fallback DNS off',
-        disclosure: 'Off by default. When enabled, the domain name is sent to Cloudflare only if the system DNS answers for that domain include at least one IPv4 address, no IPv6 addresses, and all IPv4 addresses are in 198.18.0.0/15. URL paths and query parameters are not sent. This may bypass custom DNS. Sent requests cannot be recalled, and leaving this page does not cancel a submitted save.',
-        loading: 'Reading the configuration; the setting is not yet known.', unavailable: 'The configuration could not be read; the setting is not known.',
+        summaryDescription: 'Configure smart fallback public DNS (on by default)',
+        summaryOn: 'Last read: smart fallback DNS on', summaryOff: 'Last read: smart fallback DNS off',
+        disclosure: 'On by default and toggleable anytime. Used only when the system DNS returns reserved test-range addresses: HTTPS lookups race AliDNS (223.5.5.5) and Cloudflare (1.1.1.1), while plain HTTP uses Cloudflare only. Only the domain is sent (no path or query), resolvers see the network source IP, custom DNS may be bypassed, and sent requests cannot be recalled. Changes are submitted immediately; leaving the page does not cancel a submitted request.',
+        conditionSummary: 'When is it used?', conditionDetail: 'Only when the system DNS returns at least one IPv4 address for the domain, all IPv4 addresses are in 198.18.0.0/15, and no IPv6 addresses are returned. Normal networks do not contact fallback DNS.',
+        loading: 'Reading the setting…', unavailable: 'The setting could not be read; its state is unknown.',
         currentOn: 'Last read: on (the actual setting may have changed).', currentOff: 'Last read: off (the actual setting may have changed).',
-        label: 'Enable Cloudflare fallback DNS', unsaved: 'This draft has not been submitted or applied by this page.', draftUnconfirmed: 'This draft was submitted, but the final configuration is not confirmed.',
-        readOnly: 'The configuration is read-only and cannot be saved; you can discard the local draft.', conflict: 'The last-read configuration has changed. Review it before keeping or discarding the draft.',
-        keepDraft: 'Review the last-read setting and keep the draft', acknowledge: 'I have reviewed the last-read setting', discardDraft: 'Discard local draft',
-        save: 'Save', saving: 'Submitting the save…', confirming: 'Submitted; waiting for the configuration read to confirm…',
-        notConfirmed: 'The save could not be confirmed. It may still complete, and leaving this page will not cancel it. Review the last-read setting before deciding whether to save again.',
-        saved: 'Saved and confirmed by a subsequent configuration read.', stillPending: 'The previous save has not returned; retries are blocked on this page. Leaving the page will not cancel the request.',
+        label: 'Use smart fallback public DNS', unsaved: 'This choice has not been submitted.', draftUnconfirmed: 'This choice was submitted but is not confirmed.',
+        readOnly: 'The configuration is read-only and cannot be changed.', conflict: 'The setting changed. Review the last-read value.',
+        keepDraft: 'Keep my choice', acknowledge: 'I have reviewed it', discardDraft: 'Discard local choice', reviewAndSave: 'Review the last-read setting and save my choice again',
+        save: 'Save', saving: 'Saving…', confirming: 'Waiting for confirmation…',
+        notConfirmed: 'The save could not be confirmed and may still complete. Review the last-read setting before retrying.',
+        saved: 'Saved.', stillPending: 'The previous save has not returned; retries are blocked. Leaving the page does not cancel the request.',
       },
     }), 'link-preview: DNS config locale')
-    const { ConfigSlot } = createDnsConfigUi(require)
-    ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-      name: 'plugins.row.config', key: 'dsh-inline-link-preview#inline-link-preview', locale: DNS_NS,
-    }, ConfigSlot))
-    ctx.effect(() => ctx.get('inputTriggers').registerSource(source), 'link-preview: native reference codec')
+    // The bundle page does not supply a row form. Follow the same Host namespace
+    // through the shared settings service, without making paste depend on it.
+    const { ConfigSlot, createDnsConfigStore } = createDnsConfigUi(require)
+    ctx.inject(['configForms'], settingsCtx => {
+      const forms = settingsCtx.get('configForms')
+      const store = createDnsConfigStore({ form: forms.get('inline-link-preview') })
+      settingsCtx.effect(() => () => store.dispose(), 'link-preview: settings state')
+      settingsCtx.effect(() => forms.whileServed(['inline-link-preview'], () =>
+        settingsCtx.slots.inject('plugins.bundle.config', () => settingsCtx.slots.register({
+          name: 'plugins.bundle.config', key: 'dsh-inline-link-preview', locale: DNS_NS,
+        }, props => React.createElement(ConfigSlot, { ...props, store })))), 'link-preview: plugin settings')
+    })
+    const titleCache = new Map()
+    function cachedTitle(url) {
+      const entry = titleCache.get(url)
+      if (!entry) return ''
+      if (entry.expiresAt <= Date.now()) {
+        titleCache.delete(url)
+        return ''
+      }
+      titleCache.delete(url)
+      titleCache.set(url, entry)
+      return entry.title
+    }
+    async function readTitleCached(url, signal) {
+      const cached = cachedTitle(url)
+      if (cached) return cached
+      const title = await readTitle(url, signal)
+      if (title && !signal.aborted) {
+        const kind = parseLink(url)?.kind
+        const ttl = FEISHU_KINDS.has(kind) ? FEISHU_CACHE_TTL_MS : PUBLIC_CACHE_TTL_MS
+        titleCache.delete(url)
+        titleCache.set(url, { title, expiresAt: Date.now() + ttl })
+        if (titleCache.size > CLIENT_CACHE_MAX) titleCache.delete(titleCache.keys().next().value)
+      }
+      return title
+    }
+
+    ctx.effect(() => {
+      const unregister = ctx.get('inputTriggers').registerSource(source)
+      return () => {
+        titleCache.clear()
+        if (typeof unregister === 'function') unregister()
+      }
+    }, 'link-preview: native reference codec')
 
     function PasteScope({ sessionId, inputActions }) {
       const marker = React.useRef(null)
@@ -148,8 +207,8 @@ export function composer(require, parseLink, createDnsConfigUi) {
             editor.contains(editor.ownerDocument.activeElement) && sessions.binding(sessionId) === binding &&
             input.state.getSnapshot().phase === 'plain'
           const result = pasteLink(data.getData('text/plain'), {
-            session: binding.ctx, actions: inputActions, current, readTitle,
-            unavailable: kind => input.notify('error', t(kind === 'docx' || kind === 'wiki' ? 'document' : 'publicPage')),
+            session: binding.ctx, actions: inputActions, current, cachedTitle, readTitle: readTitleCached,
+            unavailable: kind => input.notify('error', t(FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
           }, controller.signal)
           if (result === null) return
           event.preventDefault()

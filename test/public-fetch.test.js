@@ -2,14 +2,18 @@ import assert from 'node:assert/strict'
 import dns from 'node:dns/promises'
 import { EventEmitter } from 'node:events'
 import http from 'node:http'
+import http2 from 'node:http2'
 import https from 'node:https'
 import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
-import { createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from '../public-fetch.js'
+import tls from 'node:tls'
+import zlib from 'node:zlib'
+import { createDnsCache, createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from '../public-fetch.js'
 
 const page = 'https://news.example.com/story', ipv4 = '93.184.216.34', ipv6 = '2606:4700:4700::1111'
 const rejected = promise => assert.rejects(promise, { name: 'Error', message: 'public HTML unavailable' })
 const htmlHeaders = { 'content-type': 'text/html; charset=utf-8' }
+const acceptEncoding = 'gzip, deflate, br'
 const userAgent = 'dsh-inline-link-preview/0.5 (+https://github.com/mark-qtech/dsh-inline-link-preview)'
 const legacyCharsets = [
   { name: 'Shift_JIS', mime: 'Shift_JIS', meta: 'x-sjis', bytes: [0x82, 0xa0], text: 'あ', bad: [0x82, 0x20] },
@@ -32,7 +36,7 @@ function network(t, replies = [], answers = (_host, family) => family === 4 ? [i
   for (const transport of [http, https]) {
     t.mock.method(transport, 'get', (options, respond) => {
       const req = new EventEmitter(), socket = new EventEmitter()
-      const reply = replies.shift()
+      const reply = typeof replies === 'function' ? replies(options) : replies.shift()
       const call = { options, req, socket, res: undefined }
       calls.http.push(call)
       req.destroy = error => {
@@ -190,7 +194,7 @@ test('each hop validates both families; literal socket target is pinned and orig
   ])
   for (const [i, { options, res }] of calls.http.entries()) {
     assert.equal(options.agent, false)
-    assert.deepEqual(options.headers, { Host: i ? 'news.example.com' : 'example.net', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity', 'User-Agent': userAgent })
+    assert.deepEqual(options.headers, { Host: i ? 'news.example.com' : 'example.net', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': acceptEncoding, 'User-Agent': userAgent })
     assert.equal(options.maxHeaderSize, 16 * 1024)
     assert.ok(res.destroyed)
   }
@@ -512,7 +516,7 @@ test('legacy charset declarations do not weaken MIME, wire, or control-byte chec
   const replies = [
     { headers: { 'content-type': 'text/plain; charset=shift_jis' }, body },
     { headers: { 'content-type': ['text/html; charset=shift_jis', 'text/plain'] }, body },
-    { headers: { 'content-type': 'text/html; charset=shift_jis', 'content-encoding': 'gzip' }, body },
+    { headers: { 'content-type': 'text/html; charset=shift_jis', 'content-encoding': 'zstd' }, body },
     { headers: { 'content-type': 'text/html; charset=shift_jis', 'content-disposition': 'attachment' }, body },
     { headers: { 'content-type': 'text/html; charset=shift_jis' }, body: htmlBytes('<html><title>', [0x00]) },
     { headers: { 'content-type': 'text/html; charset=shift_jis' }, body, wire: Array(9).fill(wire) },
@@ -530,7 +534,7 @@ test('a stalled legacy-charset response still shares the total deadline', async 
   const calls = network(t, [{ headers: { 'content-type': 'text/html; charset=shift_jis' }, body, opened: opened.resolve }])
   const done = rejected(readPublicHtml(page))
   await opened.promise
-  t.mock.timers.tick(6000)
+  t.mock.timers.tick(8000)
   await done
   assert.ok(body.destroyed)
   assert.ok(calls.http[0].req.destroyed)
@@ -549,6 +553,7 @@ test('unknown/missing types, binary content, unsupported charset/coding, duplica
   const replies = [ {}, { 'content-type': 'application/octet-stream' }, { 'content-type': 'text/plain' },
     { 'content-type': 'application/json' }, { 'content-type': 'image/svg+xml' },
     { 'content-type': ['text/html', 'text/plain'] }, { 'content-type': 'text/html; charset=utf-16' },
+    { ...htmlHeaders, 'content-encoding': 'zstd' }, { ...htmlHeaders, 'content-encoding': 'gzip, br' },
     { ...htmlHeaders, 'content-encoding': 'gzip' }, { ...htmlHeaders, 'content-disposition': 'attachment; filename=page.html' },
   ].map(headers => ({ headers }))
   replies.push({ body: '<html>\x00data' }, { body: Buffer.from([0xff, 0xfe]) }, { body: '{"a":"<html>"}' },
@@ -614,7 +619,7 @@ test('the deadline cancels DNS promptly but retains the operation until DNS actu
   const slow = Promise.withResolvers(), calls = network(t, [], (_host, family) => family === 4 ? slow.promise : [])
   let settled = false
   const done = rejected(readPublicHtml(page)).then(() => { settled = true })
-  t.mock.timers.tick(6000)
+  t.mock.timers.tick(8000)
   await new Promise(setImmediate)
   assert.equal(calls.cancelled, 1)
   assert.equal(settled, false)
@@ -665,7 +670,7 @@ test('success and deadline wait for the underlying socket close, not just reques
   await new Promise(setImmediate)
   assert.equal(calls.http[1].req.closed, true)
   assert.equal(secondSettled, false)
-  t.mock.timers.tick(6000)
+  t.mock.timers.tick(8000)
   await new Promise(setImmediate)
   assert.equal(secondSettled, false)
   deadlineGate.resolve()
@@ -734,7 +739,7 @@ test('slow DNS and a stalled response share one deadline, including across a red
     (host, family) => family === 6 ? [] : host === 'other.org.' ? slow.promise : [ipv4])
   const done = rejected(readPublicHtml('https://other.org/'))
   t.mock.timers.tick(4000); slow.resolve([ipv4]); await opened.promise
-  t.mock.timers.tick(2000); await done
+  t.mock.timers.tick(4000); await done
   assert.ok(body.destroyed)
   assert.ok(calls.http.every(({ req }) => req.destroyed))
   assert.equal(calls.cancelled, 1)
@@ -792,7 +797,7 @@ test('opted-in fake-IP DNS fallback sends only the hostname to a fixed pinned DN
   assert.equal(target.hostname, ipv4)
   assert.equal(target.servername, 'news.example.com')
   assert.equal(target.path, '/story?article=example')
-  assert.deepEqual(target.headers, { Host: 'news.example.com', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity', 'User-Agent': userAgent })
+  assert.deepEqual(target.headers, { Host: 'news.example.com', Accept: 'text/html, application/xhtml+xml', 'Accept-Encoding': acceptEncoding, 'User-Agent': userAgent })
 })
 
 test('a normal system DNS answer does not contact the public DNS fallback', async t => {
@@ -898,7 +903,7 @@ test('fallback DNS queries share the total deadline and stalled requests are abo
   ], fakeAnswers)
   const done = rejected(readPublicHtml(page, { publicDnsFallback: true }))
   await Promise.all([opened4.promise, opened6.promise])
-  t.mock.timers.tick(6000)
+  t.mock.timers.tick(8000)
   await done
   assert.ok(first.destroyed && second.destroyed)
   assert.ok(calls.http.every(({ req }) => req.destroyed))
@@ -917,14 +922,453 @@ test('bounded JSON requires HTTPS, exact JSON type and no redirects', async t =>
     { headers: { 'content-type': 'application/json; charset=utf-8' }, body: '{"name":"ok"}' },
     { status: 302, headers: { location: '/next' } },
     { headers: { 'content-type': 'text/html' }, body: '{"name":"bad"}' },
-    { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: '{"name":"bad"}' },
+    { headers: { 'content-type': 'application/json', 'content-encoding': 'zstd' }, body: '{"name":"bad"}' },
     { headers: { 'content-type': 'application/json' }, body: '{"x":"' + 'x'.repeat(128 * 1024) + '"}' },
     { headers: { 'content-type': 'application/json' }, body: '{' },
     { headers: { 'content-type': 'application/json' }, body: Buffer.from([0xff]) },
   ])
   assert.deepEqual(await readPublicJson(page), { name: 'ok' })
-  assert.deepEqual(calls.http[0].options.headers, { Host: 'news.example.com', Accept: 'application/json', 'Accept-Encoding': 'identity', 'User-Agent': userAgent })
+  assert.deepEqual(calls.http[0].options.headers, { Host: 'news.example.com', Accept: 'application/json', 'Accept-Encoding': acceptEncoding, 'User-Agent': userAgent })
   for (let i = 0; i < 6; i++) await rejected(readPublicJson(page))
   await rejected(readPublicJson('http://news.example.com/'))
   assert.equal(calls.http.length, 7)
+})
+
+test('streaming gzip, deflate and brotli HTML and JSON decode safely within prefix and zip-bomb bounds', async t => {
+  const jandanHtml = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>大吐槽 - 煎蛋</title></head><body>ok</body></html>'
+  const hugeRaw = Buffer.concat([Buffer.from('<html><title>Big</title>'), Buffer.alloc(160 * 1024, 0x61)])
+  const bombJson = zlib.gzipSync(Buffer.from('{"x":"' + 'a'.repeat(200 * 1024) + '"}'))
+  const replies = [
+    { headers: { ...htmlHeaders, 'content-encoding': 'gzip' }, body: zlib.gzipSync(Buffer.from(jandanHtml)) },
+    { headers: { ...htmlHeaders, 'content-encoding': 'deflate' }, body: zlib.deflateSync(Buffer.from('<html><title>Deflate</title></html>')) },
+    { headers: { ...htmlHeaders, 'content-encoding': 'br' }, body: zlib.brotliCompressSync(Buffer.from('<html><title>Brotli</title></html>')) },
+    { headers: { ...htmlHeaders, 'content-encoding': 'gzip' }, body: zlib.gzipSync(hugeRaw) },
+    { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: zlib.gzipSync(Buffer.from('{"ok":true}')) },
+    { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: bombJson },
+    { headers: { ...htmlHeaders, 'content-encoding': 'br' }, body: Buffer.from('not-valid-brotli') },
+  ]
+  const calls = network(t, replies)
+  assert.equal((await readPublicHtml('https://jandan.net/tucao')).html, jandanHtml)
+  assert.match((await readPublicHtml(page)).html, /Deflate/)
+  assert.match((await readPublicHtml(page)).html, /Brotli/)
+  const capped = await readPublicHtml(page)
+  assert.equal(Buffer.byteLength(capped.html, 'utf8'), 128 * 1024)
+  assert.deepEqual(await readPublicJson(page), { ok: true })
+  await rejected(readPublicJson(page))
+  await rejected(readPublicHtml(page))
+  assert.ok(calls.http.every(({ res }) => res.destroyed))
+})
+
+test('multi-IP fallback retries the next validated public IP when the first connect fails', async t => {
+  const backupIp = '93.184.216.35'
+  const calls = network(t, (options) => {
+    if (options.hostname === ipv4) return { error: Error('connect ETIMEDOUT') }
+    return { body: '<html><title>Recovered on second IP</title></html>' }
+  }, (_host, family) => family === 4 ? [ipv4, backupIp] : [])
+  const result = await readPublicHtml(page)
+  assert.match(result.html, /Recovered on second IP/)
+  assert.deepEqual(calls.http.map(c => c.options.hostname), [ipv4, backupIp])
+})
+
+const aliDohAnswer = (family, answers = [], ttl = 60) => ({
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ Status: 0, Answer: answers.map(data => ({ type: family === 4 ? 1 : 28, TTL: ttl, data })) }),
+})
+
+test('auto mode races AliDNS and Cloudflare on HTTPS, aborts loser, recovers from poisoned AliDNS, and uses Cloudflare-only on HTTP', async t => {
+  const aliIp = '61.156.216.41', cfIp = '103.137.168.58'
+  const cfGate = Promise.withResolvers()
+  const calls1 = network(t, options => {
+    if (options.hostname === '223.5.5.5') {
+      assert.equal(options.servername, 'dns.alidns.com')
+      return aliDohAnswer(options.path.includes('type=A&') || options.path.endsWith('type=A') ? 4 : 6,
+        options.path.endsWith('type=A') ? [aliIp] : [])
+    }
+    if (options.hostname === '1.1.1.1') {
+      return { responseGate: cfGate, ...dohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? [cfIp] : []) }
+    }
+    if (options.hostname === aliIp) return { body: '<html><title>Fast domestic CDN</title></html>' }
+    return { error: Error('unexpected ip') }
+  }, fakeAnswers)
+  const fast = await readPublicHtml('https://jandan.net/tucao', { publicDnsFallback: 'auto' })
+  assert.match(fast.html, /Fast domestic CDN/)
+  assert.ok(calls1.http.filter(c => c.options.hostname === '1.1.1.1').every(c => c.req.destroyed))
+  cfGate.resolve()
+
+  // Poisoned/unreachable AliDNS IP fails TLS while Cloudflare completes cleanly.
+  const calls2 = network(t, options => {
+    if (options.hostname === '223.5.5.5') {
+      return aliDohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? [aliIp] : [])
+    }
+    if (options.hostname === '1.1.1.1') {
+      return dohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? [cfIp] : [])
+    }
+    if (options.hostname === aliIp) return { error: Error('ERR_TLS_CERT_ALTNAME_INVALID') }
+    if (options.hostname === cfIp) return { body: '<html><title>Cloudflare rescued</title></html>' }
+    return { error: Error('unexpected') }
+  }, fakeAnswers)
+  const rescued = await readPublicHtml(page, { publicDnsFallback: 'auto' })
+  assert.match(rescued.html, /Cloudflare rescued/)
+  assert.ok(calls2.http.some(c => c.options.hostname === aliIp))
+  assert.ok(calls2.http.some(c => c.options.hostname === cfIp))
+
+  // Plain HTTP in auto mode NEVER contacts AliDNS (no TLS to catch poisoned IPs).
+  const calls3 = network(t, options => {
+    if (options.hostname === '1.1.1.1') return dohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? [cfIp] : [])
+    if (options.hostname === cfIp) return { body: '<html><title>Plain HTTP via CF</title></html>' }
+    return { error: Error('should not contact ' + options.hostname) }
+  }, fakeAnswers)
+  const plain = await readPublicHtml('http://example.com/plain', { publicDnsFallback: 'auto' })
+  assert.match(plain.html, /Plain HTTP via CF/)
+  assert.equal(calls3.http.some(c => c.options.hostname === '223.5.5.5'), false)
+})
+
+test('auto mode rejects private AliDNS answers and deduplicates shared IPs', async t => {
+  const sharedIp = '180.76.198.225', extraIp = '180.76.198.77'
+  const holdAliTarget = Promise.withResolvers()
+  const calls = network(t, options => {
+    if (options.hostname === '223.5.5.5') {
+      return aliDohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? ['127.0.0.1'] : [])
+    }
+    if (options.hostname === '1.1.1.1') {
+      return dohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? [sharedIp, extraIp] : [])
+    }
+    if (options.hostname === sharedIp) return { responseGate: holdAliTarget, body: '<html><title>Dedup OK</title></html>' }
+    return { error: Error('unexpected') }
+  }, fakeAnswers)
+  holdAliTarget.resolve()
+  assert.match((await readPublicHtml(page, { publicDnsFallback: 'auto' })).html, /Dedup OK/)
+  assert.equal(calls.http.filter(c => c.options.hostname === sharedIp).length, 1)
+})
+
+test('auto mode caller cancellation waits for both DoH branches sockets to close', async t => {
+  const gate1 = Promise.withResolvers(), gate2 = Promise.withResolvers(), control = new AbortController()
+  let settled = false
+  network(t, options => {
+    if (options.hostname === '223.5.5.5') return { socketCloseGate: gate1 }
+    if (options.hostname === '1.1.1.1') return { socketCloseGate: gate2 }
+    return { error: Error('unexpected') }
+  }, fakeAnswers)
+  const op = readPublicHtml(page, { publicDnsFallback: 'auto', signal: control.signal })
+  op.then(() => { settled = true }, () => { settled = true })
+  await new Promise(setImmediate)
+  control.abort()
+  await new Promise(setImmediate)
+  assert.equal(settled, false)
+  gate1.resolve()
+  await new Promise(setImmediate)
+  assert.equal(settled, false)
+  gate2.resolve()
+  await rejected(op)
+})
+
+test('createDnsCache uses HTTP/2 DoH, caches initial hop by TTL, bypasses redirects, and falls back on H2 transport error', async t => {
+  let now = 1_000_000, h2Connects = 0, h2Queries = 0, h2Closed = 0, tlsDialed = []
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(tls, 'connect', opts => {
+    tlsDialed.push(opts)
+    const socket = new EventEmitter()
+    socket.alpnProtocol = 'http/1.1'
+    socket.readable = true
+    socket.writable = true
+    socket.destroyed = false
+    socket.destroy = () => {
+      if (!socket.destroyed) {
+        socket.destroyed = true
+        socket.closed = true
+        socket.emit('close')
+      }
+    }
+    queueMicrotask(() => socket.emit('secureConnect'))
+    return socket
+  })
+  t.mock.method(http2, 'connect', (authority) => {
+    const connectId = ++h2Connects
+    const session = new EventEmitter()
+    session.closed = false
+    session.destroyed = false
+    session.ref = () => session
+    session.unref = () => session
+    session.setTimeout = () => session
+    session.close = () => { if (!session.closed) { session.closed = true; h2Closed++; session.emit('close') } }
+    session.destroy = () => { session.destroyed = true; session.close() }
+    session.request = (headers) => {
+      h2Queries++
+      const stream = new EventEmitter()
+      stream.closed = false
+      stream.end = () => {}
+      stream.close = () => { if (!stream.closed) { stream.closed = true; stream.emit('close') } }
+      stream.destroy = () => stream.close()
+      queueMicrotask(() => {
+        if (connectId === 1) {
+          stream.emit('error', Error('mock h2 transport failure'))
+          stream.close()
+          return
+        }
+        const isA = headers[':path'].endsWith('type=A')
+        const body = JSON.stringify({
+          Status: 0,
+          Answer: isA ? [{ type: 1, TTL: 20, data: ipv4 }] : [],
+        })
+        stream.emit('response', {
+          ':status': 200,
+          'content-type': authority.includes('alidns') ? 'application/json' : 'application/dns-json',
+        })
+        stream.emit('data', Buffer.from(body))
+        stream.emit('end')
+        stream.closed = true
+        stream.emit('close')
+      })
+      return stream
+    }
+    return session
+  })
+
+  const calls = network(t, options => {
+    if (options.hostname === '1.1.1.1') return dohAnswer(options.path.endsWith('type=A') ? 4 : 6, options.path.endsWith('type=A') ? [ipv4] : [])
+    if (options.hostname === ipv4 && options.path === '/redirect') return { status: 302, headers: { location: 'https://other.example.org/final' } }
+    return { body: '<html><title>H2 Cached</title></html>' }
+  }, fakeAnswers)
+
+  const dnsCache = createDnsCache()
+  assert.ok(Object.isFrozen(dnsCache))
+  // First call: H2 mock #1 errors pre-headers, cleanly falling back to https.get!
+  assert.match((await readPublicHtml(page, { publicDnsFallback: true, dnsCache })).html, /H2 Cached/)
+  assert.equal(calls.http.some(c => c.options.hostname === '1.1.1.1'), true)
+  assert.equal(tlsDialed.at(-1).servername, 'news.example.com')
+  assert.deepEqual(tlsDialed.at(-1).ALPNProtocols, ['h2', 'http/1.1'])
+
+  // Second call on a different path of same host: H2 mock #2 succeeds and populates dnsCache (TTL 20s).
+  assert.match((await readPublicHtml('https://news.example.com/other', { publicDnsFallback: true, dnsCache })).html, /H2 Cached/)
+  const queriesAfterFill = h2Queries
+  assert.ok(queriesAfterFill >= 2)
+
+  // Third call within 20s TTL hits dnsCache: 0 new DoH queries!
+  now += 10_000
+  assert.match((await readPublicHtml('https://news.example.com/third', { publicDnsFallback: true, dnsCache })).html, /H2 Cached/)
+  assert.equal(h2Queries, queriesAfterFill)
+
+  // Redirect hop MUST bypass dnsCache and resolve fresh.
+  assert.match((await readPublicHtml('https://news.example.com/redirect', { publicDnsFallback: true, dnsCache })).html, /H2 Cached/)
+  assert.equal(h2Queries, queriesAfterFill + 2)
+
+  // Expired TTL refreshes DNS.
+  now += 25_000
+  assert.match((await readPublicHtml('https://news.example.com/expired', { publicDnsFallback: true, dnsCache })).html, /H2 Cached/)
+  assert.equal(h2Queries, queriesAfterFill + 4)
+
+  dnsCache.clear()
+  assert.ok(h2Closed >= 1)
+
+  // Forged cache token must be rejected without network calls.
+  await rejected(readPublicHtml(page, { publicDnsFallback: true, dnsCache: { clear() {} } }))
+})
+
+test('target HTTPS ALPN pools H2 sessions, recovers from stale pooled H2, and reuses TLS socket on H1 fallback', async t => {
+  let tlsConnects = 0, targetH2Connects = 0, targetH2Streams = 0, targetH2Closed = 0, nextAlpn = 'h2', failNextPooledStream = false
+  let dohDestroys = 0, lastSocketRef = true
+  t.mock.method(dns.Resolver.prototype, 'resolve4', async () => ['198.18.1.2'])
+  t.mock.method(dns.Resolver.prototype, 'resolve6', async () => [])
+
+  t.mock.method(tls, 'connect', opts => {
+    tlsConnects++
+    const socket = new EventEmitter()
+    socket.alpnProtocol = nextAlpn
+    socket.readable = true
+    socket.writable = true
+    socket.destroyed = false
+    socket.closed = false
+    socket.ref = () => { lastSocketRef = true; return socket }
+    socket.unref = () => { lastSocketRef = false; return socket }
+    socket.destroy = () => {
+      if (!socket.destroyed) {
+        socket.destroyed = true
+        socket.closed = true
+        socket.emit('close')
+      }
+    }
+    queueMicrotask(() => socket.emit('secureConnect'))
+    return socket
+  })
+
+  t.mock.method(http2, 'connect', authority => {
+    const isDoh = authority.includes('alidns') || authority.includes('cloudflare')
+    const session = new EventEmitter()
+    session.closed = false
+    session.destroyed = false
+    let sessionRef = true
+    session.ref = () => { sessionRef = true; return session }
+    session.unref = () => { sessionRef = false; return session }
+    session.setTimeout = () => session
+    if (!isDoh) targetH2Connects++
+    session.close = () => {
+      if (!session.closed) {
+        session.closed = true
+        if (!isDoh) targetH2Closed++
+        session.emit('close')
+      }
+    }
+    session.destroy = () => { session.destroyed = true; session.close() }
+    if (!isDoh) queueMicrotask(() => session.emit('connect'))
+    session.request = headers => {
+      if (isDoh) {
+        const stream = new EventEmitter()
+        stream.closed = false
+        stream.end = () => {}
+        stream.close = () => { if (!stream.closed) { stream.closed = true; stream.emit('close') } }
+        stream.destroy = () => { dohDestroys++; stream.close() }
+        // In auto mode, AliDNS wins immediately while Cloudflare is aborted in-flight via destroy().
+        if (authority.includes('cloudflare')) return stream
+        queueMicrotask(() => {
+          const isA = headers[':path'].endsWith('type=A')
+          stream.emit('response', { ':status': 200, 'content-type': 'application/json' })
+          stream.emit('data', Buffer.from(JSON.stringify({ Status: 0, Answer: isA ? [{ type: 1, TTL: 60, data: ipv4 }] : [] })))
+          stream.emit('end')
+          stream.close()
+        })
+        return stream
+      }
+      targetH2Streams++
+      assert.equal(headers.accept, 'text/html, application/xhtml+xml')
+      const stream = new PassThrough()
+      stream.end = () => stream
+      queueMicrotask(() => {
+        if (failNextPooledStream) {
+          failNextPooledStream = false
+          stream.emit('error', Error('stale peer closed'))
+          stream.destroy()
+          return
+        }
+        const gzipped = zlib.gzipSync(Buffer.from(`<html><head><title>H2:${headers[':path']}</title></head><body>ok</body></html>`))
+        stream.emit('response', { ':status': 200, 'content-type': 'text/html; charset=utf-8', 'content-encoding': 'gzip' })
+        stream.push(gzipped)
+        stream.push(null)
+      })
+      return stream
+    }
+    return session
+  })
+
+  let reusedCreateConnection = null, h1Options = null
+  t.mock.method(https, 'get', (options, cb) => {
+    h1Options = options
+    reusedCreateConnection = options.createConnection?.() ?? null
+    const req = new EventEmitter()
+    req.destroyed = false
+    req.closed = false
+    req.destroy = () => { if (!req.closed) { req.closed = true; req.emit('close') } }
+    queueMicrotask(() => {
+      if (reusedCreateConnection) req.emit('socket', reusedCreateConnection)
+      const res = new PassThrough()
+      res.statusCode = 200
+      res.headersDistinct = { 'content-type': ['text/html; charset=utf-8'] }
+      res.once('close', () => req.destroy())
+      cb(res)
+      res.end('<html><head><title>H1 Reused Socket</title></head></html>')
+    })
+    return req
+  })
+
+  const dnsCache = createDnsCache()
+  // 1) Auto HTTPS races AliDNS + Cloudflare (cancels Cloudflare via destroy()), opens 1 ALPN H2 session.
+  const first = await readPublicHtml('https://h2.example.org/one', { publicDnsFallback: 'auto', dnsCache })
+  assert.match(first.html, /H2:\/one/)
+  assert.equal(tlsConnects, 1)
+  assert.equal(targetH2Connects, 1)
+  assert.ok(dohDestroys >= 2)
+  assert.equal(lastSocketRef, false)
+
+  // 2) Second request to another path on same host/IP reuses pooled H2 session -> 0 new TLS handshakes!
+  const second = await readPublicHtml('https://h2.example.org/two', { publicDnsFallback: 'auto', dnsCache })
+  assert.match(second.html, /H2:\/two/)
+  assert.equal(tlsConnects, 1)
+  assert.equal(targetH2Connects, 1)
+  assert.equal(targetH2Streams, 2)
+
+  // 3) Stale pooled H2 fails pre-headers -> evicts session and transparently opens 1 fresh ALPN TLS connection.
+  failNextPooledStream = true
+  const third = await readPublicHtml('https://h2.example.org/three', { publicDnsFallback: 'auto', dnsCache })
+  assert.match(third.html, /H2:\/three/)
+  assert.equal(tlsConnects, 2)
+  assert.equal(targetH2Connects, 2)
+
+  // 4) dnsCache.clear() closes pooled target H2 sessions.
+  dnsCache.clear()
+  assert.ok(targetH2Closed >= 1)
+
+  // 5) ALPN http/1.1 hands off the already-connected TLS socket to openPage without dialing twice.
+  nextAlpn = 'http/1.1'
+  const h1Res = await readPublicHtml('https://h1.example.org/page', { publicDnsFallback: 'auto', dnsCache })
+  assert.match(h1Res.html, /H1 Reused Socket/)
+  assert.equal(h1Options.agent, undefined)
+  assert.equal(h1Options.headers.Connection, 'close')
+  assert.ok(reusedCreateConnection)
+  assert.equal(reusedCreateConnection.alpnProtocol, 'http/1.1')
+  assert.equal(reusedCreateConnection.destroyed, true)
+})
+
+test('stopAfterHead cuts off large streaming HTML once 32 KiB+ and </head> arrive while preserving WeChat body extraction', async t => {
+  t.mock.method(dns.Resolver.prototype, 'resolve4', async () => [ipv4])
+  t.mock.method(dns.Resolver.prototype, 'resolve6', async () => [])
+
+  let lastRes
+  t.mock.method(https, 'get', (options, cb) => {
+    const req = new EventEmitter()
+    req.closed = false
+    req.destroy = () => {
+      if (!req.closed) {
+        req.closed = true
+        req.emit('close')
+      }
+    }
+    const res = new PassThrough()
+    res.statusCode = 200
+    res.headersDistinct = { 'content-type': ['text/html; charset=utf-8'] }
+    res.once('close', () => req.destroy())
+    lastRes = res
+    queueMicrotask(() => {
+      cb(res)
+      if (options.path === '/split') {
+        const head = '<!doctype html><html><head><title>Split Head</title></head><body>'
+        // Chunk 1 (~8 KiB) has </head> below the 32 KiB minimum; Chunk 2 pushes past 32 KiB.
+        res.write(Buffer.from(head + 'x'.repeat(8 * 1024 - head.length), 'utf8'))
+        setTimeout(() => {
+          if (!res.destroyed) res.write(Buffer.from('y'.repeat(28 * 1024), 'utf8'))
+        }, 5)
+        setTimeout(() => {
+          if (!res.destroyed) res.end('<h2 id="activity-name">Split Late Body</h2></body></html>')
+        }, 60)
+        return
+      }
+      const head = '<!doctype html><html><head><title>Head Cutoff</title></head><body>'
+      // Pad with ASCII to reach ~36 KiB and end mid-way through a 3-byte UTF-8 character ("中" = E4 B8 AD).
+      const pad = Buffer.from(head + 'a'.repeat(36 * 1024 - head.length), 'utf8')
+      const splitChar = Buffer.from([0xE4, 0xB8])
+      res.write(Buffer.concat([pad, splitChar]))
+      // Deliberately keep res open without sending chunk 2 yet (unless !stopAfterHead asks for it).
+      setTimeout(() => {
+        if (!res.destroyed) {
+          res.write(Buffer.from([0xAD]))
+          res.end('<h2 id="activity-name">Body Heading</h2></body></html>')
+        }
+      }, 40)
+    })
+    return req
+  })
+
+  // With stopAfterHead: true, readPublicHtml resolves right after chunk 1 without waiting 40ms or failing on split UTF-8.
+  const fast = await readPublicHtml('https://fast.example.org/post', { stopAfterHead: true })
+  assert.match(fast.html, /Head Cutoff/)
+  assert.equal(fast.html.includes('Body Heading'), false)
+  assert.equal(lastRes.destroyed, true)
+
+  // When </head> arrives in chunk 1 (< 32 KiB) and 32 KiB is crossed in chunk 2, stopAfterHead cuts off before chunk 3.
+  const split = await readPublicHtml('https://fast.example.org/split', { stopAfterHead: true })
+  assert.match(split.html, /Split Head/)
+  assert.equal(split.html.includes('Split Late Body'), false)
+  assert.equal(lastRes.destroyed, true)
+
+  // With stopAfterHead: false (WeChat mode), readPublicHtml waits for the full <=128 KiB body.
+  const full = await readPublicHtml('https://fast.example.org/wechat', { stopAfterHead: false })
+  assert.match(full.html, /Body Heading/)
 })

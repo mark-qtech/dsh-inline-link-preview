@@ -71,7 +71,8 @@ export function createDnsConfigModel() {
   }
 
   function canEdit(state, snapshot) {
-    return snapshot.kind === 'ready' && snapshot.writable && state.phase === 'idle' && !state.uncertain && !conflict(state, snapshot)
+    return snapshot.kind === 'ready' && snapshot.writable && state.phase === 'idle' && !state.uncertain &&
+      !state.pendingUnknown && !conflict(state, snapshot)
   }
 
   function canSave(state, snapshot) {
@@ -93,13 +94,15 @@ export function createDnsConfigModel() {
     return { ...state, baseValue: snapshot.value, baseRevision: snapshot.revision, notice: undefined, uncertain: false }
   }
 
-  // This changes local state only; it never cancels an already submitted write.
+  // Discard changes only the local draft. It cannot prove a submitted write did
+  // not take effect; an uncertain outcome still needs an explicit Host review.
   function discard(state, snapshot) {
     state = sync(state, snapshot)
     if (snapshot.kind !== 'ready' || state.phase !== 'idle') return state
+    const uncertain = state.uncertain || state.pendingUnknown
     return {
       ...state, draft: snapshot.value, baseValue: snapshot.value, baseRevision: snapshot.revision,
-      uncertain: state.pendingUnknown, notice: state.pendingUnknown ? 'notConfirmed' : undefined, submitted: false,
+      uncertain, notice: uncertain ? 'notConfirmed' : undefined, submitted: false,
     }
   }
 
@@ -186,8 +189,21 @@ export function createDnsConfigController({ getForm, onChange = () => {}, schedu
 
   function snapshot() { return model.readSnapshot(getForm()) }
   function observe() { return update(model.sync(state, snapshot())) }
-  function edit(value) { return update(model.edit(state, snapshot(), value)) }
-  function keepDraft() { return update(model.keepDraft(state, snapshot())) }
+  function matches(current, expected) {
+    return current.kind === 'ready' && expected.kind === 'ready' && current.value === expected.value &&
+      current.revision === expected.revision && current.writable === expected.writable
+  }
+  function edit(value, expected) {
+    const current = snapshot()
+    if (expected && !matches(current, expected)) return update(model.sync(state, current))
+    return update(model.edit(state, current, value))
+  }
+  function keepDraft(expected) {
+    const current = snapshot()
+    // A recovery click only acknowledges the revision that was actually shown.
+    if (expected && !matches(current, expected)) return update(model.sync(state, current))
+    return update(model.keepDraft(state, current))
+  }
   function discard() { return update(model.discard(state, snapshot())) }
 
   function save() {
@@ -229,13 +245,157 @@ export function createDnsConfigController({ getForm, onChange = () => {}, schedu
   return { getState: () => state, observe, edit, keepDraft, discard, save, dispose }
 }
 
+// The store belongs to the plugin/service context, never to an individual page.
+// It subscribes to, but does not own or dispose, the shared Host form. A page
+// can unsubscribe and re-enter while the same controller still fences its write.
+export function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeout, timeoutMs = 10_000 }) {
+  const model = createDnsConfigModel()
+  const listeners = new Set()
+  let alive = true
+  let connected = false
+  let unsubscribeForm
+  let current
+  let controller
+
+  function getForm() {
+    if (!alive || !connected) return undefined
+    try {
+      return {
+        state: form.getSnapshot(),
+        mutate: typeof form.mutate === 'function' ? (...args) => form.mutate(...args) : undefined,
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  function sameHost(a, b) {
+    return a?.kind === b.kind && a?.value === b.value &&
+      a?.revision === b.revision && a?.writable === b.writable
+  }
+
+  // Cache the whole projection: useSyncExternalStore must get the same object
+  // until either the model state or the readable Host snapshot really changes.
+  function publish() {
+    if (!alive) return
+    const host = model.readSnapshot(getForm())
+    const state = controller.getState()
+    if (current && current.state === state && sameHost(current.host, host)) return
+    current = {
+      host, state,
+      dirty: model.dirty(state),
+      conflict: model.conflict(state, host),
+      editable: model.canEdit(state, host),
+      saveable: model.canSave(state, host),
+      draftKey: model.draftKey(state),
+    }
+    for (const listener of [...listeners]) listener()
+  }
+
+  controller = createDnsConfigController({ getForm, onChange: publish, schedule, cancel, timeoutMs })
+  function observe() {
+    if (!alive || !connected) return
+    controller.observe()
+    // Even while saving, a changed Host value must be visible as the last read.
+    publish()
+  }
+
+  if (form && typeof form.getSnapshot === 'function' && typeof form.subscribe === 'function') {
+    try {
+      const stop = form.subscribe(observe)
+      // Without a disposer the page cannot safely own this subscription.
+      if (typeof stop === 'function') {
+        unsubscribeForm = stop
+        connected = true
+      }
+    } catch {
+      // Fail closed if the shared provider cannot be observed.
+    }
+  }
+  // Close the gap between the controller's initial read and subscribing, even
+  // if the provider changed or synchronously emitted during subscribe().
+  observe()
+  publish()
+
+  function subscribe(listener) {
+    if (!alive) return () => {}
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+
+  function set(value, expectedHost, expectedDraft) {
+    // The checkbox event is the consent for precisely this value and displayed
+    // revision. Never submit a pre-existing or reentrantly changed draft.
+    const before = controller.getState()
+    if (expectedHost && (!sameHost(expectedHost, model.readSnapshot(getForm())) || before.draft !== expectedDraft)) {
+      observe()
+      return false
+    }
+    const after = controller.edit(value, expectedHost)
+    if (after === before || after.draft !== value) return false
+    if (expectedHost && !sameHost(expectedHost, model.readSnapshot(getForm()))) {
+      observe()
+      return false
+    }
+    return controller.save()
+  }
+
+  function review(expectedHost, expectedDraft, shouldSave = false) {
+    const actual = model.readSnapshot(getForm())
+    const before = controller.getState()
+    if (!alive || actual.kind !== 'ready' || !sameHost(expectedHost, actual) ||
+        typeof expectedDraft !== 'boolean' || before.draft !== expectedDraft ||
+        before.phase !== 'idle' || before.pendingUnknown) {
+      observe()
+      return false
+    }
+    controller.keepDraft(expectedHost)
+    const checked = controller.getState()
+    const after = model.readSnapshot(getForm())
+    if (!sameHost(expectedHost, after) || checked.draft !== expectedDraft ||
+        checked.phase !== 'idle' || checked.uncertain || checked.pendingUnknown || model.conflict(checked, after)) {
+      observe()
+      return false
+    }
+    return shouldSave ? controller.save() : true
+  }
+
+  function keepDraft(expectedHost, expectedDraft) {
+    // The public store must not acknowledge an outcome on a caller's behalf:
+    // require the same displayed Host snapshot and draft as the review action.
+    review(expectedHost, expectedDraft)
+    return controller.getState()
+  }
+
+  function dispose() {
+    if (!alive) return
+    alive = false
+    try {
+      if (unsubscribeForm) unsubscribeForm()
+    } finally {
+      controller.dispose()
+      listeners.clear()
+    }
+  }
+
+  return {
+    getSnapshot: () => current,
+    subscribe,
+    edit: controller.edit,
+    save: controller.save,
+    set,
+    review,
+    keepDraft,
+    discard: controller.discard,
+    dispose,
+  }
+}
+
 // `require` is the DSH Client module-loader function; React is the only import.
-// The component owns its ephemeral draft and releases it when its slot unmounts.
 export function createDnsConfigUi(require) {
   const React = require('react')
   const h = React.createElement
   const model = createDnsConfigModel()
-  const { readSnapshot, summaryKey, initial, sync, dirty, draftKey, conflict, canEdit, canSave } = model
 
   const textStyle = { color: 'var(--dsw-alias-label-secondary)', fontSize: 13, lineHeight: 1.5, margin: 0 }
   const buttonStyle = {
@@ -243,95 +403,77 @@ export function createDnsConfigUi(require) {
     background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
     padding: '6px 12px', font: 'inherit',
   }
-  const primaryStyle = {
-    ...buttonStyle, background: 'var(--dsw-alias-button-primary-fill)',
-    color: 'var(--dsw-alias-label-primary-foreground)',
-  }
 
-  function ConfigPage({ form, t }) {
-    const snapshot = readSnapshot(form)
-    const [state, setState] = React.useState(() => initial(snapshot))
-    const formRef = React.useRef(form)
-    const controllerRef = React.useRef()
+  function ConfigPage({ store, t }) {
+    const { host, state, dirty, conflict, editable, draftKey } = React.useSyncExternalStore(
+      store.subscribe, store.getSnapshot, store.getSnapshot,
+    )
     const descriptionId = React.useId()
-
-    // Read only committed props after asynchronous settlements, not a stale
-    // submit closure or an uncommitted concurrent render.
-    React.useLayoutEffect(() => {
-      formRef.current = form
-      const controller = createDnsConfigController({ getForm: () => formRef.current, onChange: setState })
-      controllerRef.current = controller
-      setState(controller.getState())
-      return () => {
-        controller.dispose()
-        if (controllerRef.current === controller) controllerRef.current = undefined
-      }
-    }, [])
-    React.useLayoutEffect(() => {
-      formRef.current = form
-      controllerRef.current?.observe()
-    }, [form, snapshot.kind, snapshot.value, snapshot.revision, snapshot.writable])
-
-    const shown = sync(state, snapshot)
-    const changed = conflict(shown, snapshot)
-    const busy = shown.phase !== 'idle'
-    const editable = canEdit(shown, snapshot)
-    const saveable = canSave(shown, snapshot)
-
-    function save(event) {
-      event.preventDefault()
-      controllerRef.current?.save()
-    }
-
+    const busy = state.phase !== 'idle'
     const children = [
       h('p', { key: 'disclosure', id: descriptionId, style: textStyle }, t('disclosure')),
+      h('details', { key: 'condition' },
+        h('summary', { style: { ...textStyle, cursor: 'pointer' } }, t('conditionSummary')),
+        h('p', { style: textStyle }, t('conditionDetail')),
+      ),
     ]
-    if (snapshot.kind !== 'ready' || typeof shown.draft !== 'boolean') {
-      children.push(h('p', { key: 'unavailable', role: 'status', style: textStyle }, t(snapshot.kind === 'loading' ? 'loading' : 'unavailable')))
+
+    if (host.kind !== 'ready' || typeof state.draft !== 'boolean') {
+      children.push(h('p', { key: 'unavailable', role: 'status', style: textStyle }, t(host.kind === 'loading' ? 'loading' : 'unavailable')))
     } else {
-      children.push(h('p', { key: 'current', style: textStyle }, t(snapshot.value ? 'currentOn' : 'currentOff')))
+      children.push(h('p', { key: 'current', style: textStyle }, t(host.value ? 'currentOn' : 'currentOff')))
       children.push(h('label', { key: 'label', style: { display: 'flex', alignItems: 'center', gap: 8 } },
         h('input', {
-          type: 'checkbox', checked: shown.draft, disabled: !editable,
+          type: 'checkbox', checked: state.draft, disabled: !editable,
           'aria-describedby': descriptionId,
           style: { accentColor: 'var(--dsw-alias-brand-primary)' },
-          onChange: event => controllerRef.current?.edit(event.target.checked),
+          onChange: event => store.set(event.target.checked, host, state.draft),
         }),
         h('span', null, t('label')),
       ))
-      if (draftKey(shown)) children.push(h('p', { key: 'draft', role: 'status', style: textStyle }, t(draftKey(shown))))
-      if (!snapshot.writable) children.push(h('p', { key: 'readonly', style: textStyle }, t('readOnly')))
-      if (changed) children.push(h('p', { key: 'conflict', role: 'alert', style: textStyle }, t('conflict')))
-      if (!busy && (changed || shown.uncertain)) children.push(h('div', { key: 'review' }, h('button', {
-        type: 'button', style: buttonStyle, disabled: shown.pendingUnknown,
-        onClick: () => controllerRef.current?.keepDraft(),
-      }, t(dirty(shown) ? 'keepDraft' : 'acknowledge'))))
-      if (!busy && dirty(shown)) children.push(h('div', { key: 'discard' }, h('button', {
-        type: 'button', style: buttonStyle, onClick: () => controllerRef.current?.discard(),
+      if (!busy && draftKey) children.push(h('p', { key: 'draft', role: 'status', style: textStyle }, t(draftKey)))
+      if (!host.writable) children.push(h('p', { key: 'readonly', style: textStyle }, t('readOnly')))
+      if (conflict) children.push(h('p', { key: 'conflict', role: 'alert', style: textStyle }, t('conflict')))
+      if (!busy && !state.pendingUnknown && (dirty || state.uncertain || conflict)) {
+        const needsWrite = state.draft !== host.value
+        if (!needsWrite || host.writable) children.push(h('div', { key: 'review' }, h('button', {
+          type: 'button', style: buttonStyle,
+          // Check the exact displayed revision/draft again before acknowledgement.
+          // A save here is an explicit retry, never an automatic one.
+          onClick: () => store.review(host, state.draft, needsWrite),
+        }, t(needsWrite ? 'reviewAndSave' : 'acknowledge'))))
+      }
+      if (!busy && dirty) children.push(h('div', { key: 'discard' }, h('button', {
+        type: 'button', style: buttonStyle, onClick: () => store.discard(),
       }, t('discardDraft'))))
-      children.push(h('div', { key: 'save' }, h('button', {
-        type: 'submit', disabled: !saveable,
-        style: saveable ? primaryStyle : { ...primaryStyle, opacity: 0.55 },
-      }, t('save'))))
     }
     let notice
-    if (shown.phase === 'saving') notice = 'saving'
-    else if (shown.phase === 'confirming') notice = 'confirming'
-    else if (shown.notice === 'notConfirmed') notice = 'notConfirmed'
-    else if (shown.notice === 'saved') notice = 'saved'
+    if (state.phase === 'saving') notice = 'saving'
+    else if (state.phase === 'confirming') notice = 'confirming'
+    else if (state.notice === 'notConfirmed') notice = 'notConfirmed'
     if (notice) children.push(h('p', {
       key: 'notice', role: notice === 'notConfirmed' ? 'alert' : 'status', style: textStyle,
     }, t(notice)))
-    if (shown.pendingUnknown) children.push(h('p', { key: 'pending', style: textStyle }, t('stillPending')))
+    if (state.pendingUnknown) children.push(h('p', { key: 'pending', style: textStyle }, t('stillPending')))
 
-    return h('form', { onSubmit: save, style: { display: 'grid', gap: 12, color: 'var(--dsw-alias-label-primary)' } }, children)
+    return h('div', { style: { display: 'grid', gap: 12, color: 'var(--dsw-alias-label-primary)' } }, children)
   }
 
-  function ConfigSlot({ form, t, view }) {
-    if (view === 'summary') return t(summaryKey(form))
+  function ConfigSlot({ form, store, t, view }) {
+    if (view === 'summary') {
+      if (!store) return t(model.summaryKey(form))
+      const host = store.getSnapshot().host
+      return t(host.kind !== 'ready' ? 'summaryDescription' : host.value ? 'summaryOn' : 'summaryOff')
+    }
     if (view !== 'page') return null
-    return h(ConfigPage, { form, t })
+    // Never create a page-owned controller as a fallback: that would lose an
+    // unresolved write when the page unmounts. The parent must provide a store.
+    if (!store) return h('div', { style: { display: 'grid', gap: 12 } },
+      h('p', { style: textStyle }, t('disclosure')),
+      h('p', { role: 'status', style: textStyle }, t('unavailable')),
+    )
+    return h(ConfigPage, { store, t })
   }
 
-  return { ConfigSlot, ...model }
+  return { ConfigSlot, createDnsConfigStore, ...model }
 }

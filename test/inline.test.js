@@ -11,7 +11,7 @@ vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'
 })
 plugin.apply({
   get: name => name === 'inputTriggers' ? { registerSource(value) { source = value } } : {},
-  effect: fn => fn(), locale: { register() {}, bind: () => key => key }, slots: { inject() {} },
+  effect: fn => fn(), inject() {}, locale: { register() {}, bind: () => key => key }, slots: { inject() {} },
 })
 const token = 'ExampleToken00001'
 const doc = `https://team.feishu.cn/docx/${token}`
@@ -142,7 +142,10 @@ test('replace the selection in a sentence after an earlier chip and an identical
 test('normal text, multiple links and nonmatching URLs are not intercepted', () => {
   const { s, api } = actionsFor('原文', 0)
   for (const text of [`说明 ${doc}`, `${doc}\n${wiki}`, `${doc} ${wiki}`, 'file:///tmp/index.html',
-    `http://team.feishu.cn/docx/${token}`, `https://team.feishu.cn/sheets/${token}`,
+    `http://team.feishu.cn/docx/${token}`, `http://feishu.cn/docx/${token}`,
+    `https://team.feishu.cn/messenger/${token}`, 'https://team.feishu.cn/drive/home',
+    'https://applink.feishu.cn/client/todo/task',
+    `https://team.feishu.cn/minutes/-badtoken123`, `https://team.feishu.cn/minutes/${token}/extra`,
     `https://localhost/wiki/${token}`, doc.replace('team.feishu.cn', 'u@team.feishu.cn'),
     doc.replace('team.feishu.cn', 'team.feishu.cn:3000'), `${wiki}/extra`]) {
     assert.equal(plugin.pasteLink(text, api, signal()), null, text)
@@ -253,4 +256,72 @@ test('do not consume paste if its session is unavailable or its initial insertio
   api.actions.insertText = () => false
   assert.equal(plugin.pasteLink(doc, api, signal()), null)
   assert.equal(s.requests.length, 0)
+})
+
+test('insert chip synchronously with zero network reads when api.cachedTitle hits', async () => {
+  const { api, s } = actionsFor('Look: ', 6)
+  api.cachedTitle = url => url === doc ? 'Cached Doc Title' : ''
+  const result = plugin.pasteLink(`${doc} `, api, signal())
+  // Chip and trailing whitespace preservation happen synchronously on cache hit.
+  assert.equal(s.requests.length, 0)
+  assert.equal(s.chips.length, 1)
+  assert.equal(s.chips[0].reference.label, 'Cached Doc Title')
+  assert.equal(s.text, 'Look: \ufffc ')
+  assert.equal(await result, true)
+})
+
+test('parseLink and pasteLink support Feishu minutes, wiki spaces, tasks, drive documents, and public official sites', async () => {
+  const pathCases = [
+    ['minutes', 'obcnExampleMinute000001', 'minutes'],
+    ['wiki/space', '7123456789012345678', 'wiki_space'],
+    ['sheets', 'obcnExampleMinute000001', 'sheets'],
+    ['sheet', 'obcnExampleMinute000001', 'sheets'],
+    ['base', 'obcnExampleMinute000001', 'base'],
+    ['bitable', 'obcnExampleMinute000001', 'base'],
+    ['app', 'obcnExampleMinute000001', 'base'],
+    ['slides', 'obcnExampleMinute000001', 'slides'],
+    ['slide', 'obcnExampleMinute000001', 'slides'],
+    ['docs', 'obcnExampleMinute000001', 'doc'],
+    ['mindnotes', 'obcnExampleMinute000001', 'mindnote'],
+    ['file', 'obcnExampleMinute000001', 'file'],
+    ['drive/file', 'obcnExampleMinute000001', 'file'],
+    ['drive/folder', 'obcnExampleMinute000001', 'folder'],
+    ['folder', 'obcnExampleMinute000001', 'folder'],
+  ]
+  for (const [segment, id, expectedKind] of pathCases) {
+    const cleanUrl = `https://team.feishu.cn/${segment}/${id}`
+    const parsed = plugin.parseLink(`${cleanUrl}/?from=share&disposable_login_token=secret123#sec`)
+    assert.deepEqual(parsed && { ...parsed }, {
+      kind: expectedKind,
+      lookup: cleanUrl,
+      ref: `${cleanUrl}/?from=share#sec`,
+    }, segment)
+
+    const { api, s } = actionsFor('', 0)
+    assert.equal(await plugin.pasteLink(`${cleanUrl}/?from=share&disposable_login_token=secret123#sec`, api, signal()), true, segment)
+    assert.equal(s.requests[0], cleanUrl, segment)
+    assert.equal(s.chips[0].reference.ref, `${cleanUrl}/?from=share#sec`, segment)
+  }
+
+  for (const [todoKind, guid] of [
+    ['task', 'e297ddff-06ca-4166-b917-4ce57cd3a7a0'],
+    ['tasklist', 'd300a75f-c56a-4be9-80d1-e47653028ceb'],
+  ]) {
+    const raw = `https://applink.feishu.cn/client/todo/${todoKind}?guid=${guid}&from=copy&disposable_login_token=secret#top`
+    const expectedLookup = `https://applink.feishu.cn/client/todo/${todoKind}?guid=${guid}`
+    const parsed = plugin.parseLink(raw)
+    assert.deepEqual(parsed && { ...parsed }, {
+      kind: todoKind,
+      lookup: expectedLookup,
+      ref: `https://applink.feishu.cn/client/todo/${todoKind}?guid=${guid}&from=copy#top`,
+    }, todoKind)
+  }
+
+  for (const officialUrl of ['https://open.feishu.cn/document/home/index', 'https://www.feishu.cn/']) {
+    assert.deepEqual({ ...plugin.parseLink(officialUrl) }, {
+      kind: 'web',
+      lookup: officialUrl,
+      ref: officialUrl,
+    }, officialUrl)
+  }
 })

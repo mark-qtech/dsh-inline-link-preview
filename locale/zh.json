@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "行内链接预览",
-    "description": "在聊天输入框单独粘贴一条链接，读到标题后在原位显示图标和标题；复制、发送仍是网址。支持飞书文档与知识库（需已登录 lark-cli）、公开 GitHub 页面、npm 包、YouTube 和哔哩哔哩视频、微信公众号文章及普通网页。公开页面在粘贴时匿名访问，失败或遇验证时保留网址。"
+    "description": "粘贴一条链接，在输入框原位极速显示图标和标题；复制和发送仍是网址。支持飞书（文档/妙记/知识库/表格/任务等）、公众号、B站、GitHub、Hugging Face、npm、PyPI、crates.io、RubyGems、arXiv、Wikipedia、Stack Exchange、YouTube、Vimeo、Spotify、Reddit 及常见公开网页。公开网页在粘贴时本机直连请求，目标站可能看到网络出口、路径和查询参数；设置服务可用时可在本页一键管理智能备用公共 DNS（默认开启）。"
   }
 }

@@ -4,6 +4,8 @@ const MAX_URL = 16384 // UTF-16 code units, including ignored query and fragment
 const MAX_TITLE = 200 // UTF-16 code units, before and after normalization
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/
 const BILIBILI_ID = /^BV[A-Za-z0-9]{10}$/
+const BILIBILI_AV = /^av([1-9]\d{0,11})$/
+const VIMEO_ID = /^[1-9]\d{0,11}$/
 const UNSAFE_URL = /[\s\\<>\p{Cc}\p{Cf}\p{Cs}\ufffc]/u
 const UNSAFE_DECODED_URL = /[\p{Cc}\p{Cf}\p{Cs}\ufffc]/u
 const BAD_ESCAPE = /%(?![0-9A-Fa-f]{2})/
@@ -27,8 +29,14 @@ function metadataUrl(provider, id) {
     const watchUrl = `https://www.youtube.com/watch?v=${id}`
     return `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`
   }
-  if (provider === 'bilibili' && BILIBILI_ID.test(id)) {
-    return `https://api.bilibili.com/x/web-interface/view?bvid=${id}`
+  if (provider === 'bilibili') {
+    if (BILIBILI_ID.test(id)) return `https://api.bilibili.com/x/web-interface/view?bvid=${id}`
+    const av = BILIBILI_AV.exec(id)
+    if (av && Number.isSafeInteger(Number(av[1]))) return `https://api.bilibili.com/x/web-interface/view?aid=${av[1]}`
+  }
+  if (provider === 'vimeo' && VIMEO_ID.test(id) && Number.isSafeInteger(Number(id))) {
+    const videoUrl = `https://vimeo.com/${id}`
+    return `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(videoUrl)}`
   }
   return null
 }
@@ -60,32 +68,49 @@ export function parseVideoPage(input) {
 
     // Match the original authority and path. URL normalization must not erase
     // dot-segments, userinfo, encoded hosts, an extra path, or an unusual port.
-    const match = /^https:\/\/(youtube\.com|www\.youtube\.com|m\.youtube\.com|youtu\.be|bilibili\.com|www\.bilibili\.com)(?::443)?(\/[^?#]*)?(?:\?([^#]*))?(?:#.*)?$/i.exec(input)
+    const match = /^https:\/\/(youtube\.com|www\.youtube\.com|m\.youtube\.com|music\.youtube\.com|youtu\.be|bilibili\.com|www\.bilibili\.com|m\.bilibili\.com|vimeo\.com|www\.vimeo\.com)(?::443)?(\/[^?#]*)?(?:\?([^#]*))?(?:#.*)?$/i.exec(input)
     if (!match) return null
     const host = match[1].toLowerCase(), path = match[2] ?? '', query = match[3]
     let provider, id
-    if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com') {
+    if (host === 'music.youtube.com') {
+      if (path !== '/watch') return null
+      id = queryId(query, true)
+      if (!id) return null
+      provider = 'youtube'
+    } else if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com') {
       provider = 'youtube'
       if (path === '/watch') {
         id = queryId(query, true)
         if (!id) return null
       } else {
-        const short = /^\/shorts\/([A-Za-z0-9_-]{11})\/?$/.exec(path)
-        if (!short || !queryId(query, false)) return null
-        id = short[1]
+        const sub = /^\/(?:shorts|live)\/([A-Za-z0-9_-]{11})\/?$/.exec(path)
+        if (!sub || !queryId(query, false)) return null
+        id = sub[1]
       }
     } else if (host === 'youtu.be') {
       const share = /^\/([A-Za-z0-9_-]{11})\/?$/.exec(path)
       if (!share || !queryId(query, false)) return null
       provider = 'youtube'
       id = share[1]
-    } else {
-      const video = /^\/video\/(BV[A-Za-z0-9]{10})\/?$/.exec(path)
+    } else if (host === 'bilibili.com' || host === 'www.bilibili.com' || host === 'm.bilibili.com') {
+      const video = /^\/video\/(?:(BV[A-Za-z0-9]{10})|[aA][vV]([1-9]\d{0,11}))\/?$/.exec(path)
       if (!video || !queryId(query, false)) return null
+      if (video[1]) {
+        id = video[1]
+      } else {
+        if (!Number.isSafeInteger(Number(video[2]))) return null
+        id = 'av' + video[2]
+      }
       provider = 'bilibili'
-      id = video[1]
+    } else {
+      const vimeo = /^\/([1-9]\d{0,11})\/?$/.exec(path)
+      if (!vimeo || !queryId(query, false) || !Number.isSafeInteger(Number(vimeo[1]))) return null
+      provider = 'vimeo'
+      id = vimeo[1]
     }
-    return Object.freeze({ provider, id, metadataUrl: metadataUrl(provider, id) })
+    const targetUrl = metadataUrl(provider, id)
+    if (!targetUrl) return null
+    return Object.freeze({ provider, id, metadataUrl: targetUrl })
   } catch {
     return null
   }
@@ -136,8 +161,20 @@ export function extractVideoTitle(page, data) {
     if (provider === 'bilibili') {
       if (ownData(data, 'code') !== 0) return null
       const video = ownData(data, 'data')
-      if (!record(video) || ownData(video, 'bvid') !== id) return null
+      if (!record(video)) return null
+      const av = BILIBILI_AV.exec(id)
+      if (av) {
+        if (ownData(video, 'aid') !== Number(av[1])) return null
+      } else if (ownData(video, 'bvid') !== id) {
+        return null
+      }
       return cleanTitle(ownData(video, 'title'))
+    }
+    if (provider === 'vimeo') {
+      if (ownData(data, 'provider_name') !== 'Vimeo') return null
+      const videoId = ownData(data, 'video_id')
+      if ((typeof videoId !== 'number' && typeof videoId !== 'string') || String(videoId) !== id) return null
+      return cleanTitle(ownData(data, 'title'))
     }
     return null
   } catch {
