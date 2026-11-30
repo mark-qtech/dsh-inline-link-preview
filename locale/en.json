@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Inline link previews",
-    "description": "Paste one link to show its icon and title fast in the composer; copying or sending keeps a URL. Supports Feishu/Lark (docs, wiki, minutes, sheets, tasks, etc.), WeChat, Bilibili, GitHub, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and public pages. Public pages are fetched directly on paste; sites may see the network address, path and query. Toggle smart fallback public DNS (on by default) here when the settings service is available."
+    "description": "Paste one or multiple links to show their icons and titles fast in the composer; copying or sending keeps the URLs. Supports Feishu/Lark (docs, wiki, minutes, sheets, tasks, etc.), WeChat, Bilibili, GitHub, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and public pages. Public pages are fetched directly on paste; sites may see the network address, path and query. Toggle smart fallback public DNS (on by default) here when the settings service is available."
   }
 }

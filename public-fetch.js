@@ -207,6 +207,7 @@ function getOrCreateH2Entry(cacheState, providerName) {
     },
   })
   entry.session = session
+  session.setMaxListeners?.(64)
   const drop = () => {
     if (cacheState.h2Sessions.get(providerName) === entry) cacheState.h2Sessions.delete(providerName)
   }
@@ -456,6 +457,7 @@ function createTargetH2Entry(cacheState, key, url, socket) {
     createConnection: () => socket,
   })
   entry.session = session
+  session.setMaxListeners?.(64)
   const drop = () => {
     if (cacheState.targetH2Sessions.get(key) === entry) cacheState.targetH2Sessions.delete(key)
   }

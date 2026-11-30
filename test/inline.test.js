@@ -139,9 +139,10 @@ test('replace the selection in a sentence after an earlier chip and an identical
   assert.equal(s.text, prefix + '\ufffc' + suffix)
 })
 
-test('normal text, multiple links and nonmatching URLs are not intercepted', () => {
+test('normal text and nonmatching URLs are not intercepted', () => {
   const { s, api } = actionsFor('原文', 0)
-  for (const text of [`说明 ${doc}`, `${doc}\n${wiki}`, `${doc} ${wiki}`, 'file:///tmp/index.html',
+  for (const text of ['纯文本说明', '第一行\n第二行',
+    'http://127.0.0.1/a\nhttps://example.com/login', 'file:///tmp/index.html',
     `http://team.feishu.cn/docx/${token}`, `http://feishu.cn/docx/${token}`,
     `https://team.feishu.cn/messenger/${token}`, 'https://team.feishu.cn/drive/home',
     'https://applink.feishu.cn/client/todo/task',
@@ -324,4 +325,173 @@ test('parseLink and pasteLink support Feishu minutes, wiki spaces, tasks, drive 
       ref: officialUrl,
     }, officialUrl)
   }
+})
+
+test('batch multi-line paste resolves out of order without extra spaces before newlines', async () => {
+  const urls = [
+    'https://example.com/one',
+    'https://example.com/two',
+    'https://example.com/three',
+  ]
+  const resolvers = new Map(urls.map(u => [u, Promise.withResolvers()]))
+  const { api, s } = actionsFor('', 0)
+  api.readTitle = lookup => { s.requests.push(lookup); return resolvers.get(lookup).promise }
+
+  const pending = plugin.pasteLink(urls.join('\n'), api, signal())
+  assert.equal(s.text, urls.join('\n'))
+  assert.deepEqual(s.requests, urls)
+
+  resolvers.get(urls[2]).resolve('Third')
+  await Promise.resolve(); await Promise.resolve()
+  resolvers.get(urls[0]).resolve('First')
+  await Promise.resolve(); await Promise.resolve()
+  resolvers.get(urls[1]).resolve('Second')
+
+  assert.equal(await pending, true)
+  assert.equal(s.text, '\ufffc\n\ufffc\n\ufffc ')
+  assert.equal(s.start, s.text.length)
+  assert.equal(s.end, s.text.length)
+  assert.equal(s.notices, 0)
+  // Verify exact serialized URLs on each line match the original order in draft.
+  let rebuilt = ''
+  let chipIdx = 0
+  const chipsByPos = [...s.chips].sort((a, b) => a.reference.ref.localeCompare(b.reference.ref))
+  assert.equal(chipsByPos.length, 3)
+  assert.deepEqual(s.chips.map(c => c.reference.ref), [urls[2], urls[0], urls[1]])
+  assert.equal(await source.codec.serialize(s.chips[0].reference.ref, signal()), urls[2])
+})
+
+test('batch multi-line paste preserves trailing newline and caret position', async () => {
+  const { api, s } = actionsFor('前缀：', 3)
+  assert.equal(await plugin.pasteLink('https://example.com/a\nhttps://example.com/b\n', api, signal()), true)
+  assert.equal(s.text, '前缀：\ufffc\n\ufffc\n')
+  assert.equal(s.start, s.text.length)
+  assert.equal(s.end, s.text.length)
+})
+
+test('batch paste preserves prose, Chinese punctuation, balanced parentheses, and strips temporary Feishu tokens', async () => {
+  const wikiParen = 'https://en.wikipedia.org/wiki/C_(programming_language)'
+  const raw = `说明 ${doc}?from=copy&disposable_login_token=secret，以及 (${wikiParen})。`
+  const { api, s } = actionsFor('', 0)
+  const pending = plugin.pasteLink(raw, api, signal())
+  assert.equal(s.text, `说明 ${doc}?from=copy，以及 (${wikiParen})。`)
+  assert.equal(await pending, true)
+  assert.deepEqual(new Set(s.requests), new Set([doc, wikiParen]))
+  assert.equal(s.text, '说明 \ufffc，以及 (\ufffc)。')
+  assert.deepEqual(s.chips.map(c => c.reference.clipboardText).sort(), [`${doc}?from=copy`, wikiParen].sort())
+})
+
+test('batch paste converts only valid URLs while keeping unsafe or private URLs intact', async () => {
+  const input = [
+    'https://example.com/ok',
+    'http://127.0.0.1:8080/',
+    'https://example.com/login',
+    'https://example.com/?token=secret',
+    'https://example.org/ok2',
+  ].join('\n')
+  const { api, s } = actionsFor('', 0)
+  assert.equal(await plugin.pasteLink(input, api, signal()), true)
+  assert.deepEqual(s.requests, ['https://example.com/ok', 'https://example.org/ok2'])
+  assert.equal(s.chips.length, 2)
+  assert.equal(s.text, '\ufffc\nhttp://127.0.0.1:8080/\nhttps://example.com/login\nhttps://example.com/?token=secret\n\ufffc ')
+})
+
+test('batch paste deduplicates duplicate URLs while replacing every occurrence', async () => {
+  const input = 'https://example.com/dup\nhttps://example.org/mid\nhttps://example.com/dup'
+  const { api, s } = actionsFor('', 0)
+  assert.equal(await plugin.pasteLink(input, api, signal()), true)
+  assert.deepEqual(s.requests, ['https://example.com/dup', 'https://example.org/mid'])
+  assert.equal(s.chips.length, 3)
+  assert.equal(s.text, '\ufffc\n\ufffc\n\ufffc ')
+})
+
+test('batch paste applies cachedTitle hits synchronously before awaiting uncached lookups', async () => {
+  const { api, s } = actionsFor('', 0)
+  api.cachedTitle = u => u === 'https://example.com/cached' ? 'Cached Hit' : ''
+  const deferred = Promise.withResolvers()
+  api.readTitle = lookup => { s.requests.push(lookup); return deferred.promise }
+
+  const pending = plugin.pasteLink('https://example.com/cached\nhttps://example.com/fresh', api, signal())
+  // Synchronously replaced first link before network lookup completes.
+  assert.equal(s.chips.length, 1)
+  assert.equal(s.chips[0].reference.label, 'Cached Hit')
+  assert.equal(s.text, '\ufffc\nhttps://example.com/fresh')
+  assert.deepEqual(s.requests, ['https://example.com/fresh'])
+
+  deferred.resolve('Fresh Title')
+  assert.equal(await pending, true)
+  assert.equal(s.chips.length, 2)
+  assert.equal(s.text, '\ufffc\n\ufffc ')
+})
+
+for (const reason of ['move caret', 'edit draft']) {
+  test(`mid-batch ${reason} stops subsequent replacements and retains remaining links as URLs`, async () => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers()
+    const { api, s } = actionsFor('', 0)
+    api.readTitle = lookup => lookup.endsWith('/1') ? first.promise : second.promise
+    const pending = plugin.pasteLink('https://example.com/1\nhttps://example.com/2', api, signal())
+
+    first.resolve('First Chip')
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+    assert.equal(s.chips.length, 1)
+    assert.equal(s.text, '\ufffc\nhttps://example.com/2')
+
+    if (reason === 'move caret') s.start = s.end = 0
+    if (reason === 'edit draft') { s.draftRev++; s.text += 'X' }
+    const snapshotBeforeSecond = s.text
+
+    second.resolve('Late Second')
+    await pending
+    assert.equal(s.chips.length, 1)
+    assert.equal(s.text, snapshotBeforeSecond)
+    assert.equal(s.notices, 0)
+  })
+}
+
+test('batch paste caps concurrency at 6 public and 2 Feishu concurrent requests', async () => {
+  let activePublic = 0, maxPublic = 0, activeFeishu = 0, maxFeishu = 0
+  const { api, s } = actionsFor('', 0)
+  api.readTitle = async lookup => {
+    s.requests.push(lookup)
+    const isFeishu = lookup.includes('feishu.cn')
+    if (isFeishu) { activeFeishu++; maxFeishu = Math.max(maxFeishu, activeFeishu) }
+    else { activePublic++; maxPublic = Math.max(maxPublic, activePublic) }
+    await new Promise(resolve => setTimeout(resolve, 15))
+    if (isFeishu) activeFeishu--
+    else activePublic--
+    return 'Title ' + s.requests.length
+  }
+
+  const urls = [
+    ...Array.from({ length: 10 }, (_, i) => `https://example.com/p/${i}`),
+    ...Array.from({ length: 4 }, (_, i) => `https://team.feishu.cn/docx/ExampleDoc0000${i}`),
+  ]
+  assert.equal(await plugin.pasteLink(urls.join('\n'), api, signal()), true)
+  assert.equal(maxPublic, 6)
+  assert.equal(maxFeishu, 2)
+  assert.equal(s.chips.length, 14)
+})
+
+test('batch paste enforces 30-link cap and fires at most one notice only on total failure', async () => {
+  // 31 links -> first 30 become chips, #31 stays plain URL.
+  const urls31 = Array.from({ length: 31 }, (_, i) => `https://example.com/u/${i}`)
+  const a = actionsFor('', 0)
+  assert.equal(await plugin.pasteLink(urls31.join('\n'), a.api, signal()), true)
+  assert.equal(a.s.requests.length, 30)
+  assert.equal(a.s.chips.length, 30)
+  assert.ok(a.s.text.endsWith('https://example.com/u/30'))
+
+  // All fail -> 1 unavailable notice.
+  const b = actionsFor('', 0)
+  b.api.readTitle = async () => ''
+  assert.equal(await plugin.pasteLink('https://example.com/x\nhttps://example.com/y', b.api, signal()), false)
+  assert.equal(b.s.chips.length, 0)
+  assert.equal(b.s.notices, 1)
+
+  // Partial failure -> 0 unavailable notices.
+  const c = actionsFor('', 0)
+  c.api.readTitle = async u => u.endsWith('/ok') ? 'OK' : ''
+  assert.equal(await plugin.pasteLink('https://example.com/ok\nhttps://example.com/fail', c.api, signal()), true)
+  assert.equal(c.s.chips.length, 1)
+  assert.equal(c.s.notices, 0)
 })

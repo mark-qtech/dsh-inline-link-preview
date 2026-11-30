@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "行内链接预览",
-    "description": "粘贴一条链接，在输入框原位极速显示图标和标题；复制和发送仍是网址。支持飞书（文档/妙记/知识库/表格/任务等）、公众号、B站、GitHub、Hugging Face、npm、PyPI、crates.io、RubyGems、arXiv、Wikipedia、Stack Exchange、YouTube、Vimeo、Spotify、Reddit 及常见公开网页。公开网页在粘贴时本机直连请求，目标站可能看到网络出口、路径和查询参数；设置服务可用时可在本页一键管理智能备用公共 DNS（默认开启）。"
+    "description": "粘贴单条或多条链接，在输入框原位极速批量显示图标和标题；复制和发送仍是网址。支持飞书（文档/妙记/知识库/表格/任务等）、公众号、B站、GitHub、Hugging Face、npm、PyPI、crates.io、RubyGems、arXiv、Wikipedia、Stack Exchange、YouTube、Vimeo、Spotify、Reddit 及常见公开网页。公开网页在粘贴时本机直连请求，目标站可能看到网络出口、路径和查询参数；设置服务可用时可在本页一键管理智能备用公共 DNS（默认开启）。"
   }
 }

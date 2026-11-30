@@ -11,6 +11,48 @@ export function composer(require, parseLink, createDnsConfigUi) {
   const CLIENT_CACHE_MAX = 200
   const PUBLIC_CACHE_TTL_MS = 10 * 60 * 1000
   const FEISHU_CACHE_TTL_MS = 60 * 1000
+  const MAX_PASTE_TEXT = 65_536
+  const MAX_BATCH_LINKS = 30
+  const PUBLIC_BATCH_CONCURRENCY = 6
+  const FEISHU_BATCH_CONCURRENCY = 2
+  const URL_TOKEN_RE = /https?:\/\/[^\s\\<>\u0000-\u001f\u007f\ufffc"'`]+/giu
+  const CJK_STOP_RE = /[，。！？；：、“”‘’（）【】《》「」『』]/u
+
+  function countChar(str, ch) {
+    let n = 0
+    for (let i = 0; i < str.length; i++) if (str[i] === ch) n++
+    return n
+  }
+
+  function trimMatchedUrl(token) {
+    const cjk = token.search(CJK_STOP_RE)
+    let raw = cjk >= 0 ? token.slice(0, cjk) : token
+    while (raw.length) {
+      const stripped = raw.replace(/[.,;:!?]+$/u, '')
+      if (stripped !== raw) { raw = stripped; continue }
+      const last = raw.at(-1)
+      if (last === ')' && countChar(raw, ')') > countChar(raw, '(')) { raw = raw.slice(0, -1); continue }
+      if (last === ']' && countChar(raw, ']') > countChar(raw, '[')) { raw = raw.slice(0, -1); continue }
+      if (last === '}' && countChar(raw, '}') > countChar(raw, '{')) { raw = raw.slice(0, -1); continue }
+      break
+    }
+    return raw
+  }
+
+  function extractLinks(text, maxLinks = MAX_BATCH_LINKS) {
+    if (typeof text !== 'string' || text.length > MAX_PASTE_TEXT) return []
+    const results = []
+    URL_TOKEN_RE.lastIndex = 0
+    for (const match of text.matchAll(URL_TOKEN_RE)) {
+      const raw = trimMatchedUrl(match[0])
+      if (!raw) continue
+      const link = parseLink(raw)
+      if (!link) continue
+      results.push({ rawStart: match.index, rawEnd: match.index + raw.length, link })
+      if (results.length >= maxLinks) break
+    }
+    return results
+  }
 
   async function readTitle(url, signal) {
     const response = await fetch(`/feishu-link-preview?url=${encodeURIComponent(url)}`, {
@@ -43,10 +85,150 @@ export function composer(require, parseLink, createDnsConfigUi) {
     return inserted
   }
 
+  function pasteBatch(text, matches, api, signal) {
+    let insertedText = '', cursor = 0
+    const items = []
+    for (const m of matches) {
+      insertedText += text.slice(cursor, m.rawStart)
+      const relStart = insertedText.length
+      insertedText += m.link.ref
+      items.push({ relStart, relEnd: insertedText.length, link: m.link, replaced: false })
+      cursor = m.rawEnd
+    }
+    insertedText += text.slice(cursor)
+
+    const before = api.actions.captureInsertion()
+    if (!api.actions.insertText(insertedText, before)) return null
+    const after = api.actions.captureInsertion()
+    let pasteEnd = before.start + insertedText.length
+    if (after.start !== pasteEnd || after.end !== pasteEnd) return Promise.resolve(false)
+
+    for (const item of items) {
+      item.start = before.start + item.relStart
+      item.end = before.start + item.relEnd
+      item.nextChar = insertedText[item.relEnd] ?? ''
+    }
+
+    let expectedRev = after.draftRev
+    let expectedCaret = pasteEnd
+    let anyInserted = false
+    let stopped = false
+
+    function replaceItem(item, title) {
+      if (stopped || item.replaced || !title || signal.aborted || !api.current()) return false
+      const caret = api.actions.captureInsertion()
+      if (caret.draftRev !== expectedRev || caret.start !== expectedCaret || caret.end !== expectedCaret) {
+        stopped = true
+        return false
+      }
+      const inserted = api.session.bail(api.session, 'slash/input-insert-reference', {
+        span: { start: item.start, end: item.end, draftRev: expectedRev },
+        reference: { source: SOURCE, appearance: 'file', ref: item.link.ref, clipboardText: item.link.ref, label: title },
+      }) === true
+      if (!inserted) {
+        stopped = true
+        return false
+      }
+      let pos = api.actions.captureInsertion()
+      if (item.nextChar !== '' && item.nextChar !== ' ' &&
+          pos.draftRev === expectedRev + 1 && pos.start === item.start + 2 && pos.end === pos.start) {
+        if (api.actions.insertText('', { start: item.start + 1, end: item.start + 2, draftRev: pos.draftRev })) {
+          pos = api.actions.captureInsertion()
+        }
+      }
+      const delta = (pos.start - item.start) - (item.end - item.start)
+      item.end = pos.start
+      item.replaced = true
+      anyInserted = true
+      pasteEnd += delta
+      for (const other of items) {
+        if (other.start > item.start) {
+          other.start += delta
+          other.end += delta
+        }
+      }
+      if (pos.start !== pasteEnd) {
+        if (!api.actions.insertText('', { start: pasteEnd, end: pasteEnd, draftRev: pos.draftRev })) {
+          stopped = true
+          return true
+        }
+        pos = api.actions.captureInsertion()
+      }
+      expectedRev = pos.draftRev
+      expectedCaret = pos.start
+      return true
+    }
+
+    const groupMap = new Map()
+    for (const item of items) {
+      let group = groupMap.get(item.link.lookup)
+      if (!group) {
+        group = { lookup: item.link.lookup, kind: item.link.kind, items: [] }
+        groupMap.set(item.link.lookup, group)
+      }
+      group.items.push(item)
+    }
+
+    const uncached = []
+    for (const group of groupMap.values()) {
+      const cached = typeof api.cachedTitle === 'function' ? api.cachedTitle(group.lookup) : ''
+      if (cached) {
+        for (const item of group.items) {
+          if (!replaceItem(item, cached)) break
+        }
+      } else {
+        uncached.push(group)
+      }
+    }
+
+    if (!uncached.length || stopped) return Promise.resolve(anyInserted)
+
+    const feishuGroups = [], publicGroups = []
+    for (const group of uncached) {
+      if (FEISHU_KINDS.has(group.kind)) feishuGroups.push(group)
+      else publicGroups.push(group)
+    }
+
+    async function runPool(groups, concurrency) {
+      if (!groups.length || stopped || signal.aborted) return
+      let nextIndex = 0
+      const workers = Array.from({ length: Math.min(concurrency, groups.length) }, async () => {
+        while (nextIndex < groups.length && !stopped && !signal.aborted && api.current()) {
+          const group = groups[nextIndex++]
+          let title = ''
+          try { title = await api.readTitle(group.lookup, signal) } catch { /* Keep the usable links. */ }
+          if (!title || stopped || signal.aborted || !api.current()) continue
+          for (const item of group.items) {
+            if (!replaceItem(item, title)) break
+          }
+        }
+      })
+      await Promise.all(workers)
+    }
+
+    return (async () => {
+      await Promise.all([
+        runPool(publicGroups, PUBLIC_BATCH_CONCURRENCY),
+        runPool(feishuGroups, FEISHU_BATCH_CONCURRENCY),
+      ])
+      if (!anyInserted && !stopped && !signal.aborted && api.current()) {
+        const caret = api.actions.captureInsertion()
+        if (caret.draftRev === expectedRev && caret.start === expectedCaret && caret.end === expectedCaret) {
+          api.unavailable(items[0].link.kind)
+        }
+      }
+      return anyInserted
+    })()
+  }
+
   // null leaves an ordinary paste to DSH. Otherwise the fallback URL is inserted synchronously.
   function pasteLink(text, api, signal) {
+    if (signal.aborted || !api.current()) return null
     const link = parseLink(text)
-    if (!link || signal.aborted || !api.current()) return null
+    if (!link) {
+      const matches = extractLinks(text, MAX_BATCH_LINKS)
+      return matches.length ? pasteBatch(text, matches, api, signal) : null
+    }
     const before = api.actions.captureInsertion()
     const leading = text.slice(0, text.length - text.trimStart().length), trailing = text.slice(text.trimEnd().length)
     if (!api.actions.insertText(leading + link.ref + trailing, before)) return null
@@ -229,5 +411,5 @@ export function composer(require, parseLink, createDnsConfigUi) {
     }
     ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, id: SOURCE, order: 10 }, PasteScope))
   }
-  return { inject: ['slots', 'sessions', 'conversation', 'inputTriggers', 'locale'], apply, parseLink, pasteLink, watchInterruptions }
+  return { inject: ['slots', 'sessions', 'conversation', 'inputTriggers', 'locale'], apply, parseLink, extractLinks, pasteLink, watchInterruptions }
 }
