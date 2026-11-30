@@ -1,6 +1,6 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.5.0-beta.6",
+  "version": "0.5.0",
   "description": "Preview one or multiple pasted links (up to 30 per paste) as inline icons and titles in the DeepSeek Harness composer. Supports Feishu/Lark (docs, wiki, minutes, sheets, base, slides, tasks), WeChat articles, Bilibili, GitHub, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and accessible public webpages; copying or sending keeps the original URLs.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",
@@ -24,7 +24,7 @@
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public",
-    "tag": "beta"
+    "tag": "latest"
   },
   "scripts": {
     "build": "node build-client.js",
