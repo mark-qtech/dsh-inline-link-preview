@@ -1005,3 +1005,109 @@ test('plugin disposal unsubscribes only the store, cancels its timer, and ignore
   assert.equal(store.set(false), false)
   assert.equal(store.save(), false)
 })
+
+test('Milestone 3 settings store handles setField, drafts, diagnostics, clearServerCache, and layered UI', async t => {
+  const calls = []
+  let clearedLocal = 0
+  const state = {
+    status: 'ready',
+    revision: 5,
+    writable: true,
+    value: {
+      cloudflareDnsFallback: true,
+      proxyMode: 'off',
+      historyMessagePreview: false,
+      githubCliPrivate: false,
+      larkCliPath: '',
+      ignoredDomains: '',
+      atRecentLinks: true,
+      stripTrackingParams: true,
+    },
+  }
+  const f = sharedForm({ ...state }, async (ops, revision) => {
+    calls.push({ ops, revision })
+    if (revision !== f.getSnapshot().revision) return false
+    const nextVal = { ...f.getSnapshot().value, [ops[0].path[0]]: ops[0].value }
+    f.update({ status: 'ready', revision: revision + 1, writable: true, value: nextVal })
+    return true
+  })
+  const fetched = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    fetched.push({ url, init })
+    if (url === '/feishu-link-preview/diagnostics') {
+      return {
+        ok: true,
+        async json() {
+          return {
+            ok: true,
+            larkCli: { found: true, auth: 'authenticated' },
+            ghCli: { found: false, auth: 'missing' },
+            proxyStatus: 'active-loopback',
+            cacheEntries: 4,
+          }
+        },
+      }
+    }
+    if (url === '/feishu-link-preview/cache/clear') {
+      return { ok: true, async json() { return { ok: true, cleared: true } } }
+    }
+    if (url.startsWith('/feishu-link-preview?url=')) {
+      return {
+        ok: true,
+        async json() {
+          return { ok: true, title: 'Debug Looked Up Title', debug: { source: 'html', cacheHit: false, elapsedMs: 12 } }
+        },
+      }
+    }
+    return { ok: false }
+  })
+
+  const store = createDnsConfigStore({
+    form: f,
+    onClearCache: () => { clearedLocal++ },
+  })
+  assert.equal(store.getSettings().kind, 'ready')
+  assert.equal(await store.setField('proxyMode', 'env'), true)
+  assert.equal(store.getSettings().values.proxyMode, 'env')
+
+  store.setTextDraft('larkCliPath', '/custom/lark-cli')
+  assert.equal(store.getSettings().drafts.larkCliPath, '/custom/lark-cli')
+  assert.equal(await store.setField('larkCliPath', '/custom/lark-cli'), true)
+  assert.equal(store.getSettings().values.larkCliPath, '/custom/lark-cli')
+  assert.equal(store.getSettings().drafts.larkCliPath, null)
+
+  await store.checkDiagnostics()
+  assert.equal(store.getSettings().diag.status, 'ready')
+  assert.equal(store.getSettings().diag.data.cacheEntries, 4)
+
+  await store.clearServerCache()
+  assert.equal(clearedLocal, 1)
+  assert.equal(store.getSettings().cacheStatus, 'cleared')
+  assert.equal(store.getSettings().diag.data.cacheEntries, 0)
+
+  store.setTestUrl('https://example.org/')
+  await store.runTestLookup()
+  assert.equal(store.getSettings().testResult.status, 'ready')
+  assert.equal(store.getSettings().testResult.data.title, 'Debug Looked Up Title')
+  assert.ok(fetched.some(req => req.url.endsWith('&debug=1')))
+
+  // Verify ConfigSlot/ConfigPage renders 4 main toggles, diag card, and <details> advanced section.
+  let seq = 0
+  const fakeReact = {
+    createElement(type, props, ...children) { return { type, props: props || {}, children: children.flat(Infinity) } },
+    useSyncExternalStore(_sub, snap) { return snap() },
+    useId() { return `id-${++seq}` },
+  }
+  const { ConfigSlot } = createDnsConfigUi(() => fakeReact)
+  const slot = ConfigSlot({ view: 'page', store, t: k => k })
+  const root = slot.type(slot.props)
+  const nodes = []
+  const walk = n => { if (n && typeof n === 'object') { nodes.push(n); for (const c of n.children) walk(c) } }
+  walk(root)
+  const checkboxes = nodes.filter(n => n.type === 'input' && n.props.type === 'checkbox')
+  assert.equal(checkboxes.length, 6) // 4 main + 2 advanced
+  assert.ok(nodes.some(n => n.children.includes('diagTitle')))
+  assert.ok(nodes.some(n => n.type === 'details' && n.children.some(c => c?.type === 'summary' && c.children?.includes('advancedSummary'))))
+  store.dispose()
+})
+

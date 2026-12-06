@@ -442,4 +442,219 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
   for (const dispose of [...env.effects, ...ioEnv.effects, ...envEffects].reverse()) dispose()
 })
 
+test('Milestone 3 registers M3 locales, activates @ recent links (order 50), propagates live policy settings, and clears caches', async () => {
+  const registeredRules = []
+  const uiConversation = { userText: { register(rule) { registeredRules.push(rule); return () => {} } } }
+  const subscribers = new Set()
+  const operations = []
+  const effectCleanups = []
+  const fetchCalls = []
+  let nextTitle = 'First React Guide'
+  let snapshot = {
+    status: 'ready',
+    revision: 1,
+    writable: true,
+    value: {
+      cloudflareDnsFallback: true,
+      proxyMode: 'off',
+      historyMessagePreview: false,
+      githubCliPrivate: false,
+      larkCliPath: '',
+      ignoredDomains: '',
+      atRecentLinks: true,
+      stripTrackingParams: true,
+    },
+  }
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn) },
+    async mutate(ops, revision) {
+      operations.push({ ops, revision })
+      if (revision !== snapshot.revision) return false
+      snapshot = { ...snapshot, value: { ...snapshot.value, [ops[0].path[0]]: ops[0].value }, revision: revision + 1 }
+      for (const fn of [...subscribers]) fn()
+      return true
+    },
+  }
+
+  let plugin, source
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const overlayRegistrations = []
+  const dictionaries = new Map()
+  const effects = []
+  const fakeElement = Object.assign(new EventTarget(), {
+    isConnected: true,
+    isContentEditable: true,
+    ownerDocument: null,
+    contains: el => el === fakeElement,
+    closest(sel) {
+      if (sel === '[data-composer-card]') return fakeCard
+      if (sel === '[data-composer-input][contenteditable="true"]') return fakeElement
+      return null
+    },
+  })
+  fakeElement.ownerDocument = { activeElement: fakeElement }
+  const fakeCard = {
+    listeners: new Map(),
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn) },
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn) },
+    ownerDocument: { defaultView: { addEventListener() {}, removeEventListener() {} } },
+    closest: sel => sel === '[data-composer-card]' ? fakeCard : null,
+    dispatchPaste(ev) { for (const fn of [...(this.listeners.get('paste') ?? [])]) fn(ev) },
+  }
+
+  vm.runInNewContext(client, {
+    window: { __ModuleLoader__: { load(mod) { plugin = mod.factory(() => ({
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
+      useRef: () => ({ current: fakeCard }),
+      useEffect: fn => { const c = fn(); if (typeof c === 'function') effectCleanups.push(c) },
+      useState: init => [init, () => {}],
+      useSyncExternalStore: (_sub, snap) => snap(),
+    })) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    async fetch(url, init) {
+      fetchCalls.push({ url, init })
+      if (url === '/feishu-link-preview/cache/clear') return { ok: true, async json() { return { ok: true, cleared: true } } }
+      return { ok: true, async json() { return { ok: true, title: nextTitle } } }
+    },
+  })
+
+  let text = '', draftRev = 1
+  const sessionCtx = {
+    bail(_origin, _event, { span }) {
+      if (span.draftRev !== draftRev) return false
+      text = text.slice(0, span.start) + '\ufffc ' + text.slice(span.end)
+      draftRev++
+      return true
+    },
+  }
+  const binding = { ctx: sessionCtx }
+
+  plugin.apply({
+    get(name) {
+      if (name === 'inputTriggers') return { registerSource(v) { source = v; return () => {} } }
+      if (name === 'sessions') return { binding: id => id === 's1' ? binding : null }
+      if (name === 'conversation') return { input: { for: () => ({ state: { getSnapshot: () => ({ phase: 'plain' }) }, notify() {} }) } }
+      if (name === 'configForms') return { get: () => form, whileServed: (_ids, fn) => fn() }
+      if (name === 'uiConversation') return uiConversation
+      return {}
+    },
+    effect(fn) { const d = fn(); if (typeof d === 'function') effects.push(d); return d },
+    inject(names, cb) {
+      if (names[0] === 'configForms' || names[0] === 'uiConversation') {
+        cb({
+          get: name => name === 'configForms' ? { get: () => form, whileServed: (_ids, fn) => fn() } : uiConversation,
+          effect(fn) { const d = fn(); if (typeof d === 'function') effects.push(d); return d },
+          slots: {
+            inject: (_n, fn) => fn(),
+            register(desc, comp) { overlayRegistrations.push({ descriptor: desc, component: comp }); return () => {} },
+          },
+        })
+      }
+    },
+    locale: { register(ns, dict) { dictionaries.set(ns, dict); return () => {} }, bind: () => key => key },
+    slots: {
+      inject: (_n, fn) => fn(),
+      register(desc, comp) { overlayRegistrations.push({ descriptor: desc, component: comp }); return () => {} },
+    },
+  })
+
+  assert.equal(subscribers.size, 1, 'single form subscriber invariant must hold in M3')
+  assert.equal(source.trigger, '@')
+  assert.equal(source.order, 50)
+  assert.equal(source.showGroupTitle, false)
+
+  // Verify M3 locale keys in both zh and en.
+  const dnsDict = dictionaries.get('linkPreviewDnsConfig')
+  const pasteDict = dictionaries.get('feishuLinkPreview')
+  const requiredDnsKeys = [
+    'proxyLabel', 'proxyHelp', 'proxyBoundary', 'githubCliLabel', 'githubCliHelp',
+    'diagTitle', 'diagCheckBtn', 'diagChecking', 'diagMissing', 'diagAuthOk', 'diagAuthFail',
+    'diagProxyLabel', 'diagCacheLabel', 'diagError', 'proxyStatus_off', 'proxyStatus_active-loopback',
+    'proxyStatus_unset', 'proxyStatus_rejected-non-loopback', 'cacheClearBtn', 'cacheClearing',
+    'cacheCleared', 'testUrlPlaceholder', 'testBtn', 'testRunning', 'testUnavailable',
+    'advancedSummary', 'atRecentLinksLabel', 'atRecentLinksHelp', 'stripTrackingLabel',
+    'stripTrackingHelp', 'larkCliPathLabel', 'ignoredDomainsLabel',
+  ]
+  for (const locale of ['zh', 'en']) {
+    assert.ok(typeof pasteDict?.[locale]?.recentSection === 'string' && pasteDict[locale].recentSection)
+    for (const k of requiredDnsKeys) assert.ok(typeof dnsDict?.[locale]?.[k] === 'string' && dnsDict[locale][k], `${locale}.${k}`)
+  }
+
+  // Trigger paste of 4 links -> populates recentStore LRU.
+  const overlay = overlayRegistrations.find(r => r.descriptor.name === 'conversation.input.overlay')
+  overlay.component({
+    sessionId: 's1',
+    inputActions: {
+      captureInsertion: () => ({ start: text.length, end: text.length, draftRev }),
+      insertText(v, at) {
+        if (at.draftRev !== draftRev) return false
+        text = text.slice(0, at.start) + v + text.slice(at.end)
+        draftRev++
+        return true
+      },
+    },
+  })
+  const doPaste = async (url, label) => {
+    nextTitle = label
+    text = ''; draftRev = 1
+    let prevented = false
+    fakeCard.dispatchPaste({
+      type: 'paste', target: fakeElement, cancelable: true,
+      get defaultPrevented() { return prevented },
+      clipboardData: { files: [], getData: () => url },
+      preventDefault() { prevented = true },
+      stopPropagation() {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  await doPaste('https://example.org/a', 'Alpha Link')
+  await doPaste('https://example.org/b', 'Beta Link')
+  await doPaste('https://example.org/c', 'Gamma Link')
+  await doPaste('https://example.org/d?utm_source=social#h1', 'Delta Guide')
+
+  // Bare @ returns top 3 most recent (tracking parameter stripped from ref).
+  const bare = await source.candidates({ sessionId: 's1' }, { query: '', position: 'inline', signal: new AbortController().signal })
+  assert.deepEqual(Array.from(bare, c => c.name), ['Delta Guide', 'Gamma Link', 'Beta Link'])
+  assert.equal(bare[0].value, 'https://example.org/d#h1')
+  assert.equal(bare[0].section, 'recentSection')
+
+  // Keyword filter finds older item cleanly and onPick returns insert outcome.
+  const filtered = await source.candidates({ sessionId: 's1' }, { query: 'alpha', position: 'inline', signal: new AbortController().signal })
+  assert.equal(filtered.length, 1)
+  const picked = source.onPick({ candidate: filtered[0], session: { sessionId: 's1' }, position: 'inline', via: 'menu', action: 'pick', span: { start: 0, end: 6, draftRev: 1 } })
+  assert.deepEqual({ ...picked, insert: { ...picked.insert } }, {
+    insert: {
+      source: 'feishu-link-preview',
+      appearance: 'file',
+      ref: 'https://example.org/a',
+      clipboardText: 'https://example.org/a',
+      label: 'Alpha Link',
+    },
+  })
+
+  // Turn off atRecentLinks and filter an ignored domain live via store.setField.
+  const bundle = overlayRegistrations.find(r => r.descriptor.name === 'plugins.bundle.config')
+  const store = bundle.component({ view: 'page', t: key => key }).props.store
+  await store.setField('atRecentLinks', false)
+  assert.deepEqual([...await source.candidates({ sessionId: 's1' }, { query: '', signal: new AbortController().signal })], [])
+  await store.setField('ignoredDomains', 'ignored.org')
+  assert.equal(registeredRules[0].match('check https://sub.ignored.org/post', 0), undefined)
+  assert.ok(registeredRules[0].match('check https://example.org/post', 0))
+
+  // clearServerCache clears client titleCache & recentStore too.
+  await store.setField('atRecentLinks', true)
+  assert.ok((await source.candidates({ sessionId: 's1' }, { query: '', signal: new AbortController().signal })).length > 0)
+  await store.clearServerCache()
+  assert.deepEqual([...await source.candidates({ sessionId: 's1' }, { query: '', signal: new AbortController().signal })], [])
+
+  for (const cleanup of [...effectCleanups, ...effects].reverse()) cleanup?.()
+  assert.equal(subscribers.size, 0)
+})
+
+
 

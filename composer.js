@@ -1,6 +1,6 @@
 // Installed as a plain DSH module-loader factory by build-client.js. No editor-private imports.
 export function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
-  const { createTitleStore, createLazyPreviewQueue, createLinkUserText } = userTextHelpers
+  const { createTitleStore, createLazyPreviewQueue, createLinkUserText, detectPlatform, compactUrlLabel, createRecentLinksStore } = userTextHelpers
   const SOURCE = 'feishu-link-preview' // stable across upgrades for restored drafts
   const SLOT = 'conversation.input.overlay'
   const NS = 'feishuLinkPreview'
@@ -225,7 +225,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
     return merged
   }
 
-  function extractLinks(text, maxLinks = MAX_BATCH_LINKS) {
+  function extractLinks(text, maxLinks = MAX_BATCH_LINKS, parse = parseLink) {
     if (typeof text !== 'string' || text.length > MAX_PASTE_TEXT || maxLinks <= 0) return []
     const excluded = computeExcludedRanges(text)
     const results = []
@@ -239,7 +239,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       const rawEnd = rawStart + raw.length
       while (exIdx < excluded.length && excluded[exIdx][1] <= rawStart) exIdx++
       if (exIdx < excluded.length && excluded[exIdx][0] < rawEnd && excluded[exIdx][1] > rawStart) continue
-      const link = parseLink(raw)
+      const link = parse(raw)
       if (!link) continue
       if (!seenLookups.has(link.lookup)) {
         if (seenLookups.size >= maxLinks) continue
@@ -369,6 +369,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       item.end = pos.start
       item.replaced = true
       anyInserted = true
+      api.onResolved?.(item.link, title)
       pasteEnd += delta
       for (const other of items) {
         if (other.start > item.start) {
@@ -522,9 +523,10 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
   // null leaves an ordinary paste to DSH. Otherwise the fallback URL is inserted synchronously.
   function pasteLink(text, api, signal) {
     if (signal.aborted || !api.current()) return null
-    const link = parseLink(text)
+    const parse = typeof api?.parse === 'function' ? api.parse : parseLink
+    const link = parse(text)
     if (!link) {
-      const matches = extractLinks(text, MAX_BATCH_LINKS)
+      const matches = extractLinks(text, MAX_BATCH_LINKS, parse)
       return matches.length ? pasteBatch(text, matches, api, signal) : null
     }
     const before = api.actions.captureInsertion()
@@ -536,7 +538,9 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
     if (after.start !== pasteEnd || after.end !== pasteEnd) return Promise.resolve(false)
     const cached = typeof api.cachedTitle === 'function' ? api.cachedTitle(link.lookup) : ''
     if (cached) {
-      return Promise.resolve(insertChip(api, start, end, pasteEnd, after.draftRev, link.ref, cached, trailing))
+      const inserted = insertChip(api, start, end, pasteEnd, after.draftRev, link.ref, cached, trailing)
+      if (inserted) api.onResolved?.(link, cached)
+      return Promise.resolve(inserted)
     }
     const span = { start, end, draftRev: after.draftRev }
     return (async () => {
@@ -546,7 +550,9 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       const caret = api.actions.captureInsertion()
       if (caret.draftRev !== span.draftRev || caret.start !== pasteEnd || caret.end !== pasteEnd) return false
       if (!title) { api.unavailable(link.kind); return false }
-      return insertChip(api, start, end, pasteEnd, span.draftRev, link.ref, title, trailing)
+      const inserted = insertChip(api, start, end, pasteEnd, span.draftRev, link.ref, title, trailing)
+      if (inserted) api.onResolved?.(link, title)
+      return inserted
     })()
   }
 
@@ -567,18 +573,6 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
     }
   }
 
-  const source = {
-    trigger: '@', name: SOURCE, showGroupTitle: false,
-    candidates: async () => [], onPick: () => undefined,
-    codec: { clipboardText: ref => ref, serialize: async ref => ref },
-    openReference(_session, { ref }) {
-      const link = parseLink(ref)
-      if (!link) return false
-      window.open(link.ref, '_blank', 'noopener,noreferrer')
-      return true
-    },
-  }
-
   function apply(ctx) {
     const React = require('react')
     const sessions = ctx.get('sessions')
@@ -594,6 +588,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         copyUrl: '复制原网址',
         copied: '已复制',
         openLink: '打开链接',
+        recentSection: '最近链接',
       },
       en: {
         lang: 'en',
@@ -606,6 +601,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         copyUrl: 'Copy URL',
         copied: 'Copied',
         openLink: 'Open link',
+        recentSection: 'Recent links',
       },
     }), 'link-preview: paste feedback')
     const t = ctx.locale.bind(NS)
@@ -624,8 +620,40 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         save: '保存', saving: '正在保存…', confirming: '等待确认…',
         notConfirmed: '尚未确认保存结果，写入可能仍会完成。请核对上次读取的状态后再决定是否重试。',
         saved: '已保存。', stillPending: '先前保存尚未返回，暂不允许重试；离开页面不会取消请求。',
+        proxyLabel: '启用本机 HTTP 代理（环境变量）',
+        proxyHelp: '默认关闭。仅当你在 Clash、Surge、v2ray 等本机代理软件下出现直连超时或打不开外网公开站时开启。开启后将读取环境变量 HTTPS_PROXY / HTTP_PROXY。',
+        proxyBoundary: '安全边界：仅允许本机回环地址（127.0.0.1 / localhost / [::1]）的 HTTP CONNECT 隧道；拒绝内网/远程代理与代理凭据，仍强制公网域名校验与严格 TLS 证书验证（支持 NO_PROXY）。',
         historyPreviewLabel: '历史消息与队列按需懒加载标题',
         historyPreviewHelp: '默认关闭：已发送消息与队列仅复用本机已有缓存渲染（零额外请求）。开启后，进入可视区域的未缓存链接将按低并发（≤3）懒加载标题。',
+        githubCliLabel: '使用 gh CLI 查询私有 GitHub 链接',
+        githubCliHelp: '默认关闭。仅当公开页面抓取无法读取标题（例如私有仓库、Issue 或 PR）时，才尝试调用本机已登录的 gh CLI 查询（只读 api GET）。',
+        diagTitle: '状态诊断与测试台',
+        diagCheckBtn: '检测运行状态',
+        diagChecking: '检测中…',
+        diagMissing: '未检测到命令',
+        diagAuthOk: '已登录',
+        diagAuthFail: '未登录或需重新授权',
+        diagProxyLabel: '本机代理状态',
+        diagCacheLabel: '服务端缓存条数',
+        diagError: '诊断请求失败，请确认本机服务运行正常。',
+        proxyStatus_off: '已关闭（直连）',
+        'proxyStatus_active-loopback': '已启用（本机回环隧道就绪）',
+        proxyStatus_unset: '已开启开关，但环境变量未配置或被 NO_PROXY 排除',
+        'proxyStatus_rejected-non-loopback': '已拒绝非本机或不受支持的代理地址',
+        cacheClearBtn: '清空标题缓存',
+        cacheClearing: '清空中…',
+        cacheCleared: '已清空',
+        testUrlPlaceholder: '输入单条测试链接（如 https://example.com）',
+        testBtn: '测试解析',
+        testRunning: '测试中…',
+        testUnavailable: '未能获取到可用标题',
+        advancedSummary: '进阶设置（@ 近期链接、参数清理、CLI 路径与忽略域名）',
+        atRecentLinksLabel: '在 @ 触发菜单中复用近期预览链接',
+        atRecentLinksHelp: '默认开启：输入 @ 时在底部展示最近解析过的链接（裸敲 @ 显示最近 3 条），选中后 0ms 原位复插。',
+        stripTrackingLabel: '自动清理分享追踪参数',
+        stripTrackingHelp: '默认开启：自动移除 utm_*、spm_id_from、vd_source、fbclid、gclid 等已知追踪字段，不影响普通业务参数与段落锚点。',
+        larkCliPathLabel: '自定义 lark-cli 可执行路径（留空自动探测）',
+        ignoredDomainsLabel: '忽略的域名（逗号或空格分隔，支持子域名）',
       },
       en: {
         summaryDescription: 'Configure smart fallback public DNS (on by default)',
@@ -640,10 +668,60 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         save: 'Save', saving: 'Saving…', confirming: 'Waiting for confirmation…',
         notConfirmed: 'The save could not be confirmed and may still complete. Review the last-read setting before retrying.',
         saved: 'Saved.', stillPending: 'The previous save has not returned; retries are blocked. Leaving the page does not cancel the request.',
+        proxyLabel: 'Use local loopback HTTP proxy (from environment)',
+        proxyHelp: 'Off by default. Enable only when running a local proxy tool such as Clash, Surge, or v2ray to reach public sites. Reads HTTPS_PROXY / HTTP_PROXY from the host environment.',
+        proxyBoundary: 'Security boundary: only loopback HTTP CONNECT proxies (127.0.0.1 / localhost / [::1]) without embedded credentials are permitted. Public domain checks and strict TLS verification remain enforced (respects NO_PROXY).',
         historyPreviewLabel: 'Lazy-load titles in sent messages & queue',
         historyPreviewHelp: 'Off by default: sent messages and queue reuse local cached titles only (zero network requests). When enabled, uncached links entering the viewport lazy-fetch titles at concurrency <= 3.',
+        githubCliLabel: 'Use gh CLI fallback for private GitHub links',
+        githubCliHelp: 'Off by default. When public HTML cannot read a title (such as private repos, issues, or PRs), fall back to read-only api GET via the local authenticated gh CLI.',
+        diagTitle: 'Diagnostics & test bench',
+        diagCheckBtn: 'Check status',
+        diagChecking: 'Checking…',
+        diagMissing: 'not found',
+        diagAuthOk: 'authenticated',
+        diagAuthFail: 'not signed in or expired',
+        diagProxyLabel: 'Local proxy',
+        diagCacheLabel: 'Server cache entries',
+        diagError: 'Diagnostics failed; verify the host service is running.',
+        proxyStatus_off: 'off (direct connection)',
+        'proxyStatus_active-loopback': 'active (loopback tunnel ready)',
+        proxyStatus_unset: 'enabled, but proxy env is unset or bypassed by NO_PROXY',
+        'proxyStatus_rejected-non-loopback': 'rejected non-loopback or unsupported proxy URL',
+        cacheClearBtn: 'Clear title cache',
+        cacheClearing: 'Clearing…',
+        cacheCleared: 'Cleared',
+        testUrlPlaceholder: 'Enter a URL to test (e.g. https://example.com)',
+        testBtn: 'Test lookup',
+        testRunning: 'Testing…',
+        testUnavailable: 'No usable title was returned',
+        advancedSummary: 'Advanced settings (@ recent links, tracking cleanup, CLI path & ignored domains)',
+        atRecentLinksLabel: 'Suggest recent previewed links in @ menu',
+        atRecentLinksHelp: 'On by default: typing @ lists recently resolved links at the bottom (bare @ shows up to 3) for 0ms re-insertion.',
+        stripTrackingLabel: 'Strip known tracking query parameters',
+        stripTrackingHelp: 'On by default: removes utm_*, spm_id_from, vd_source, fbclid, gclid, etc. while preserving ordinary parameters and fragment anchors.',
+        larkCliPathLabel: 'Custom lark-cli executable path (leave empty to auto-detect)',
+        ignoredDomainsLabel: 'Ignored domains (comma or space separated, matches subdomains)',
       },
     }), 'link-preview: DNS config locale')
+
+    const recentStore = typeof createRecentLinksStore === 'function' ? createRecentLinksStore(50) : null
+    let historyEnabled = false
+    let atRecentLinksEnabled = true
+    let ignoredDomains = ''
+    let stripTrackingParams = true
+    const getPolicyOptions = () => (!ignoredDomains && stripTrackingParams) ? undefined : { ignoredDomains, stripTrackingParams }
+    const parseWithConfig = raw => parseLink(raw, getPolicyOptions())
+    function recordRecent(link, title) {
+      if (!recentStore || !link || !title) return
+      recentStore.record({
+        lookup: link.lookup,
+        ref: link.ref,
+        title,
+        kind: link.kind,
+        platform: typeof detectPlatform === 'function' ? detectPlatform(link.kind, link.ref) : 'web',
+      })
+    }
 
     const titleStore = typeof createTitleStore === 'function'
       ? createTitleStore({ isFeishuKind: kind => FEISHU_KINDS.has(kind), publicTtlMs: PUBLIC_CACHE_TTL_MS, feishuTtlMs: FEISHU_CACHE_TTL_MS, maxEntries: CLIENT_CACHE_MAX })
@@ -683,7 +761,8 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       const epoch = cacheEpoch
       const title = await readTitle(url, signal, lang)
       if (title && !signal?.aborted && epoch === cacheEpoch) {
-        const kind = parseLink(url)?.kind
+        const parsed = parseWithConfig(url) ?? parseLink(url)
+        const kind = parsed?.kind
         if (titleStore) {
           titleStore.set(key, title, kind)
         } else {
@@ -692,11 +771,11 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
           fallbackMap.set(key, { title, expiresAt: Date.now() + ttl })
           if (fallbackMap.size > CLIENT_CACHE_MAX) fallbackMap.delete(fallbackMap.keys().next().value)
         }
+        if (parsed) recordRecent(parsed, title)
       }
       return title
     }
 
-    let historyEnabled = false
     const configSubscribers = new Set()
     const notifyConfigSubscribers = () => {
       for (const listener of [...configSubscribers]) listener()
@@ -706,10 +785,48 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
     // through the shared settings service, without making paste depend on it.
     const { ConfigSlot, createDnsConfigStore } = createDnsConfigUi(require)
     ctx.inject(['configForms'], settingsCtx => {
+      const readResetFingerprint = settingsSnap => {
+        if (settingsSnap?.kind !== 'ready' || !settingsSnap.values) return undefined
+        const v = settingsSnap.values
+        return [
+          Boolean(v.cloudflareDnsFallback),
+          v.proxyMode === 'env' ? 'env' : 'off',
+          Boolean(v.githubCliPrivate),
+          String(v.larkCliPath ?? ''),
+          String(v.ignoredDomains ?? ''),
+          v.stripTrackingParams !== false,
+        ].join('\u0000')
+      }
       const forms = settingsCtx.get('configForms')
-      const store = createDnsConfigStore({ form: forms.get('inline-link-preview') })
+      const store = createDnsConfigStore({
+        form: forms.get('inline-link-preview'),
+        onClearCache: () => {
+          clearTitleCache()
+          recentStore?.clear()
+        },
+      })
       let lastDnsFallback = store.getSnapshot().host.kind === 'ready' ? store.getSnapshot().host.value : undefined
-      historyEnabled = Boolean(store.getSettings?.().values?.historyMessagePreview)
+      let lastResetFingerprint = readResetFingerprint(store.getSettings?.())
+      const applySettingsSnapshot = settingsSnap => {
+        const vals = settingsSnap?.values
+        if (!vals) return
+        const nextHistory = Boolean(vals.historyMessagePreview)
+        const nextAtRecent = vals.atRecentLinks !== false
+        const nextIgnored = typeof vals.ignoredDomains === 'string' ? vals.ignoredDomains : ''
+        const nextStrip = vals.stripTrackingParams !== false
+        const changed = nextHistory !== historyEnabled || nextIgnored !== ignoredDomains || nextStrip !== stripTrackingParams
+        historyEnabled = nextHistory
+        atRecentLinksEnabled = nextAtRecent
+        ignoredDomains = nextIgnored
+        stripTrackingParams = nextStrip
+        const nextFp = readResetFingerprint(settingsSnap)
+        if (nextFp !== undefined) {
+          if (lastResetFingerprint !== undefined && nextFp !== lastResetFingerprint) clearTitleCache()
+          lastResetFingerprint = nextFp
+        }
+        if (changed) notifyConfigSubscribers()
+      }
+      applySettingsSnapshot(store.getSettings?.())
       notifyConfigSubscribers()
       const stopSyncCache = store.subscribe(() => {
         const { host } = store.getSnapshot()
@@ -718,17 +835,16 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         lastDnsFallback = host.value
       })
       const stopSyncSettings = store.subscribeSettings?.(() => {
-        const nextHistory = Boolean(store.getSettings?.().values?.historyMessagePreview)
-        if (nextHistory !== historyEnabled) {
-          historyEnabled = nextHistory
-          notifyConfigSubscribers()
-        }
+        applySettingsSnapshot(store.getSettings?.())
       })
       settingsCtx.effect(() => () => {
         stopSyncCache()
         stopSyncSettings?.()
         store.dispose()
         historyEnabled = false
+        atRecentLinksEnabled = true
+        ignoredDomains = ''
+        stripTrackingParams = true
         notifyConfigSubscribers()
       }, 'link-preview: settings state')
       settingsCtx.effect(() => forms.whileServed(['inline-link-preview'], () =>
@@ -746,7 +862,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         const lazyQueue = createLazyPreviewQueue({
           readTitle: url => readTitleCached(url, undefined),
           titleStore: titleStoreView,
-          parseLink,
+          parseLink: parseWithConfig,
           concurrency: 3,
         })
         const rule = userText.createLinkUserTextRule({
@@ -754,6 +870,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
           URL_TOKEN_RE,
           trimMatchedUrl,
           computeExcludedRanges,
+          getPolicyOptions,
         })
         const LinkUserTextNode = userText.createLinkUserTextNode({
           titleStore: titleStoreView,
@@ -781,10 +898,56 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       })
     }
 
+    const source = {
+      trigger: '@',
+      name: SOURCE,
+      order: 50,
+      showGroupTitle: false,
+      async candidates(_session, req) {
+        if (!atRecentLinksEnabled || !recentStore || req?.signal?.aborted) return []
+        const items = recentStore.query(req?.query ?? '')
+        const section = t('recentSection')
+        return items.map(item => ({
+          name: item.title,
+          description: typeof compactUrlLabel === 'function' ? compactUrlLabel(item.ref) : item.ref,
+          icon: 'file',
+          section,
+          value: item.ref,
+        }))
+      },
+      onPick(pick) {
+        if (!pick || pick.action === 'drill') return undefined
+        const rawRef = pick.candidate?.value ?? pick.candidate?.name
+        const link = parseWithConfig(rawRef) ?? parseLink(rawRef)
+        if (!link) return undefined
+        const label = (typeof pick.candidate?.label === 'string' && pick.candidate.label.trim()) ||
+          (typeof pick.candidate?.name === 'string' && pick.candidate.name.trim()) ||
+          link.ref
+        recordRecent(link, label)
+        return {
+          insert: {
+            source: SOURCE,
+            appearance: 'file',
+            ref: link.ref,
+            clipboardText: link.ref,
+            label,
+          },
+        }
+      },
+      codec: { clipboardText: ref => ref, serialize: async ref => ref },
+      openReference(_session, { ref }) {
+        const link = parseWithConfig(ref) ?? parseLink(ref)
+        if (!link) return false
+        window.open(link.ref, '_blank', 'noopener,noreferrer')
+        return true
+      },
+    }
+
     ctx.effect(() => {
       const unregister = ctx.get('inputTriggers').registerSource(source)
       return () => {
         clearTitleCache()
+        recentStore?.clear()
         if (typeof unregister === 'function') unregister()
       }
     }, 'link-preview: native reference codec')
@@ -817,7 +980,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
             editor.contains(editor.ownerDocument.activeElement) && sessions.binding(sessionId) === binding &&
             input.state.getSnapshot().phase === 'plain'
           const result = pasteLink(data.getData('text/plain'), {
-            session: binding.ctx, actions: inputActions, current, cachedTitle, readTitle: readTitleCached,
+            session: binding.ctx, actions: inputActions, current, parse: parseWithConfig, cachedTitle, readTitle: readTitleCached, onResolved: recordRecent,
             unavailable: kind => input.notify('error', t(kind === 'mixed' ? 'mixed' : FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
             onProgress(info) {
               if (!announcedLoading && info?.total >= 2) {

@@ -1,6 +1,6 @@
 # 行内链接预览 · 发布清单
 
-发布对象：`dsh-inline-link-preview@0.5.0`，npm 标签 **`latest`**。本目录是公开发行源；本地试装和 `--dry-run` 都不会发布到 npm，也不会让插件自动出现在市场里。
+发布对象：`dsh-inline-link-preview@0.7.0`，npm 标签 **`latest`**。本目录是公开发行源；本地试装和 `--dry-run` 都不会发布到 npm，也不会让插件自动出现在市场里。
 
 ## 1. 由维护者补齐的信息
 
@@ -18,7 +18,7 @@ npm run build
 npm test
 mkdir -p dist
 npm pack --ignore-scripts --pack-destination ./dist
-npm publish ./dist/dsh-inline-link-preview-0.5.0.tgz --dry-run --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+npm publish ./dist/dsh-inline-link-preview-0.7.0.tgz --dry-run --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
 ```
 
 核对输出中的名称、版本号、文件清单、标签和完整性摘要；包应带预构建客户端、中英文元数据、图标、补丁、说明和许可证。先用一个**没有启用旧包**的 profile 安装该本地压缩包，按[使用步骤](./docs/GUIDE.md#安装与使用)验证：标题位于输入行内、前后文字保留、复制得到网址、网络不通时仍可编辑。截图如需公开，只用公开示例地址，勿带私人会话或账号信息。
@@ -28,12 +28,12 @@ npm publish ./dist/dsh-inline-link-preview-0.5.0.tgz --dry-run --ignore-scripts 
 有该包发布权限的维护者在自己的终端完成 npm 所需认证，不要将令牌或验证码写进仓库或发给他人。下面第一条**是真实发布**，不要作为测试命令运行：
 
 ```sh
-npm publish ./dist/dsh-inline-link-preview-0.5.0.tgz --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+npm publish ./dist/dsh-inline-link-preview-0.7.0.tgz --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
 npm view dsh-inline-link-preview dist-tags --json --registry=https://registry.npmjs.org/
-npm view dsh-inline-link-preview@0.5.0 version dist.tarball dist.integrity --registry=https://registry.npmjs.org/
+npm view dsh-inline-link-preview@0.7.0 version dist.tarball dist.integrity --registry=https://registry.npmjs.org/
 ```
 
-确认 **`latest` 指向 `0.5.0`**、远端压缩包可下载且完整性与本地相符，再在干净 profile 验证安装。预发布版本应发到 `beta` 标签，不要把预发布版推成 `latest`。如果不走 npm，也可把已验证的压缩包挂到公开 GitHub **Release**（例如标签 `v0.5.0`），让用户安装固定版本附件。
+确认 **`latest` 指向 `0.7.0`**、远端压缩包可下载且完整性与本地相符，再在干净 profile 验证安装。预发布版本应发到 `beta` 标签，不要把预发布版推成 `latest`。如果不走 npm，也可把已验证的压缩包挂到公开 GitHub **Release**（例如标签 `v0.7.0`），让用户安装固定版本附件。
 
 ## 4. 核对社区市场收录
 

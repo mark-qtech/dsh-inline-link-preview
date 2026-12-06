@@ -248,7 +248,7 @@ export function createDnsConfigController({ getForm, onChange = () => {}, schedu
 // The store belongs to the plugin/service context, never to an individual page.
 // It subscribes to, but does not own or dispose, the shared Host form. A page
 // can unsubscribe and re-enter while the same controller still fences its write.
-export function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeout, timeoutMs = 10_000 }) {
+export function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeout, timeoutMs = 10_000, onClearCache } = {}) {
   const model = createDnsConfigModel()
   const listeners = new Set()
   const settingsListeners = new Set()
@@ -259,6 +259,12 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
   let current
   let currentSettings
   let controller
+  let larkDraft = null
+  let ignoredDraft = null
+  let diagState = { status: 'idle', data: null }
+  let cacheStatus = 'idle'
+  let testUrl = ''
+  let testResult = { status: 'idle', data: null }
 
   function readRawState() {
     if (!alive || !connected) return undefined
@@ -295,8 +301,22 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
       pendingKeys: [...fieldPending],
       values: {
         cloudflareDnsFallback: typeof val.cloudflareDnsFallback === 'boolean' ? val.cloudflareDnsFallback : true,
+        proxyMode: val.proxyMode === 'env' ? 'env' : 'off',
         historyMessagePreview: typeof val.historyMessagePreview === 'boolean' ? val.historyMessagePreview : false,
+        githubCliPrivate: typeof val.githubCliPrivate === 'boolean' ? val.githubCliPrivate : false,
+        larkCliPath: typeof val.larkCliPath === 'string' ? val.larkCliPath : '',
+        ignoredDomains: typeof val.ignoredDomains === 'string' ? val.ignoredDomains : '',
+        atRecentLinks: typeof val.atRecentLinks === 'boolean' ? val.atRecentLinks : true,
+        stripTrackingParams: typeof val.stripTrackingParams === 'boolean' ? val.stripTrackingParams : true,
       },
+      drafts: {
+        larkCliPath: larkDraft,
+        ignoredDomains: ignoredDraft,
+      },
+      diag: diagState,
+      cacheStatus,
+      testUrl,
+      testResult,
     }
   }
 
@@ -304,8 +324,21 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     if (!a || !b) return false
     if (a.kind !== b.kind || a.revision !== b.revision || a.writable !== b.writable) return false
     if (a.pendingKeys.length !== b.pendingKeys.length || a.pendingKeys.some((k, i) => k !== b.pendingKeys[i])) return false
-    return a.values.cloudflareDnsFallback === b.values.cloudflareDnsFallback &&
-      a.values.historyMessagePreview === b.values.historyMessagePreview
+    const av = a.values, bv = b.values
+    return av.cloudflareDnsFallback === bv.cloudflareDnsFallback &&
+      av.proxyMode === bv.proxyMode &&
+      av.historyMessagePreview === bv.historyMessagePreview &&
+      av.githubCliPrivate === bv.githubCliPrivate &&
+      av.larkCliPath === bv.larkCliPath &&
+      av.ignoredDomains === bv.ignoredDomains &&
+      av.atRecentLinks === bv.atRecentLinks &&
+      av.stripTrackingParams === bv.stripTrackingParams &&
+      a.drafts.larkCliPath === b.drafts.larkCliPath &&
+      a.drafts.ignoredDomains === b.drafts.ignoredDomains &&
+      a.diag === b.diag &&
+      a.cacheStatus === b.cacheStatus &&
+      a.testUrl === b.testUrl &&
+      a.testResult === b.testResult
   }
 
   function publishSettings() {
@@ -384,13 +417,106 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     fieldPending.add(key)
     publishSettings()
     try {
-      return await form.mutate([{ op: 'set', path: [key], value }], revision) === true
+      const ok = await form.mutate([{ op: 'set', path: [key], value }], revision) === true
+      if (ok) {
+        if (key === 'larkCliPath') larkDraft = null
+        if (key === 'ignoredDomains') ignoredDraft = null
+      }
+      return ok
     } catch {
       return false
     } finally {
       fieldPending.delete(key)
       observe()
     }
+  }
+
+  function setTextDraft(key, value) {
+    if (!alive) return
+    if (key === 'larkCliPath') larkDraft = String(value ?? '')
+    else if (key === 'ignoredDomains') ignoredDraft = String(value ?? '')
+    publishSettings()
+  }
+
+  async function checkDiagnostics() {
+    if (!alive || typeof fetch !== 'function') return
+    diagState = { status: 'loading', data: diagState.data }
+    publishSettings()
+    try {
+      const res = await fetch('/feishu-link-preview/diagnostics', {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json', 'x-dsh-inline-preview': '1' },
+        cache: 'no-store',
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
+      })
+      if (!res.ok) throw Error('diag failed')
+      const body = await res.json()
+      if (!alive || !body?.ok) throw Error('diag invalid')
+      diagState = { status: 'ready', data: body }
+    } catch {
+      if (!alive) return
+      diagState = { status: 'error', data: null }
+    }
+    publishSettings()
+  }
+
+  async function clearServerCache() {
+    if (!alive) return
+    cacheStatus = 'clearing'
+    publishSettings()
+    try {
+      if (typeof onClearCache === 'function') onClearCache()
+      if (typeof fetch === 'function') {
+        const res = await fetch('/feishu-link-preview/cache/clear', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json', 'x-dsh-inline-preview': '1' },
+          cache: 'no-store',
+          signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
+        })
+        if (!res.ok) throw Error('clear failed')
+      }
+      if (!alive) return
+      cacheStatus = 'cleared'
+      if (diagState.status === 'ready' && diagState.data) {
+        diagState = { status: 'ready', data: { ...diagState.data, cacheEntries: 0 } }
+      }
+    } catch {
+      if (!alive) return
+      cacheStatus = 'error'
+    }
+    publishSettings()
+  }
+
+  function setTestUrl(value) {
+    if (!alive) return
+    testUrl = String(value ?? '')
+    if (testResult.status !== 'idle') testResult = { status: 'idle', data: null }
+    publishSettings()
+  }
+
+  async function runTestLookup() {
+    if (!alive || typeof fetch !== 'function') return
+    const target = testUrl.trim()
+    if (!target) return
+    testResult = { status: 'loading', data: null }
+    publishSettings()
+    try {
+      const endpoint = `/feishu-link-preview?url=${encodeURIComponent(target)}&debug=1`
+      const res = await fetch(endpoint, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json', 'x-dsh-inline-preview': '1' },
+        cache: 'no-store',
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      })
+      const body = await res.json().catch(() => null)
+      if (!alive) return
+      testResult = { status: res.ok && body ? 'ready' : 'error', data: body }
+    } catch {
+      if (!alive) return
+      testResult = { status: 'error', data: null }
+    }
+    publishSettings()
   }
 
   function set(value, expectedHost, expectedDraft) {
@@ -431,8 +557,6 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
   }
 
   function keepDraft(expectedHost, expectedDraft) {
-    // The public store must not acknowledge an outcome on a caller's behalf:
-    // require the same displayed Host snapshot and draft as the review action.
     review(expectedHost, expectedDraft)
     return controller.getState()
   }
@@ -455,6 +579,11 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     getSettings: () => currentSettings,
     subscribeSettings,
     setField,
+    setTextDraft,
+    checkDiagnostics,
+    clearServerCache,
+    setTestUrl,
+    runTestLookup,
     edit: controller.edit,
     save: controller.save,
     set,
@@ -472,10 +601,28 @@ export function createDnsConfigUi(require) {
   const model = createDnsConfigModel()
 
   const textStyle = { color: 'var(--dsw-alias-label-secondary)', fontSize: 13, lineHeight: 1.5, margin: 0 }
+  const subLabelStyle = { fontWeight: 500, fontSize: 13, color: 'var(--dsw-alias-label-primary)' }
   const buttonStyle = {
     border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 6,
     background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
-    padding: '6px 12px', font: 'inherit',
+    padding: '6px 12px', font: 'inherit', cursor: 'pointer',
+  }
+  const inputStyle = {
+    flex: '1 1 220px',
+    border: '1px solid var(--dsw-alias-border-l2)',
+    borderRadius: 6,
+    padding: '6px 10px',
+    background: 'var(--dsw-alias-bg-layer-1)',
+    color: 'var(--dsw-alias-label-primary)',
+    font: 'inherit',
+    fontSize: 13,
+  }
+  const sectionCardStyle = {
+    border: '1px solid var(--dsw-alias-border-l2)',
+    borderRadius: 8,
+    padding: 12,
+    display: 'grid',
+    gap: 10,
   }
 
   function ConfigPage({ store, t }) {
@@ -484,9 +631,20 @@ export function createDnsConfigUi(require) {
     )
     const settings = store.getSettings && store.subscribeSettings
       ? React.useSyncExternalStore(store.subscribeSettings, store.getSettings, store.getSettings)
-      : { kind: 'unavailable', writable: false, pendingKeys: [], values: { historyMessagePreview: false } }
+      : {
+          kind: 'unavailable', writable: false, pendingKeys: [],
+          values: {
+            proxyMode: 'off', historyMessagePreview: false, githubCliPrivate: false,
+            larkCliPath: '', ignoredDomains: '', atRecentLinks: true, stripTrackingParams: true,
+          },
+          drafts: { larkCliPath: null, ignoredDomains: null },
+          diag: { status: 'idle', data: null }, cacheStatus: 'idle', testUrl: '', testResult: { status: 'idle', data: null },
+        }
+
     const descriptionId = React.useId()
+    const proxyDescId = React.useId()
     const historyDescId = React.useId()
+    const ghDescId = React.useId()
     const busy = state.phase !== 'idle'
     const children = [
       h('p', { key: 'disclosure', id: descriptionId, style: textStyle }, t('disclosure')),
@@ -507,7 +665,7 @@ export function createDnsConfigUi(require) {
           style: { accentColor: 'var(--dsw-alias-brand-primary)' },
           onChange: event => store.set(event.target.checked, host, state.draft),
         }),
-        h('span', null, t('label')),
+        h('span', { style: subLabelStyle }, t('label')),
       ))
       if (!busy && draftKey) children.push(h('p', { key: 'draft', role: 'status', style: textStyle }, t(draftKey)))
       if (!host.writable) children.push(h('p', { key: 'readonly', style: textStyle }, t('readOnly')))
@@ -516,8 +674,6 @@ export function createDnsConfigUi(require) {
         const needsWrite = state.draft !== host.value
         if (!needsWrite || host.writable) children.push(h('div', { key: 'review' }, h('button', {
           type: 'button', style: buttonStyle,
-          // Check the exact displayed revision/draft again before acknowledgement.
-          // A save here is an explicit retry, never an automatic one.
           onClick: () => store.review(host, state.draft, needsWrite),
         }, t(needsWrite ? 'reviewAndSave' : 'acknowledge'))))
       }
@@ -535,20 +691,176 @@ export function createDnsConfigUi(require) {
     if (state.pendingUnknown) children.push(h('p', { key: 'pending', style: textStyle }, t('stillPending')))
 
     if (settings.kind === 'ready') {
-      const historyPending = settings.pendingKeys.includes('historyMessagePreview')
-      children.push(h('hr', { key: 'sep-history', style: { border: 0, borderTop: '1px solid var(--dsw-alias-border-l2)', margin: '4px 0' } }))
-      children.push(h('label', { key: 'history-label', style: { display: 'flex', alignItems: 'center', gap: 8 } },
-        h('input', {
-          type: 'checkbox',
-          checked: Boolean(settings.values.historyMessagePreview),
-          disabled: !settings.writable || historyPending,
-          'aria-describedby': historyDescId,
-          style: { accentColor: 'var(--dsw-alias-brand-primary)' },
-          onChange: event => store.setField('historyMessagePreview', event.target.checked),
-        }),
-        h('span', null, t('historyPreviewLabel')),
+      const pending = settings.pendingKeys
+      const vals = settings.values
+      const checkRow = (keyName, checked, labelKey, helpKey, descId, onToggle, extra) => h('div', { key: `row-${keyName}`, style: { display: 'grid', gap: 4 } },
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('input', {
+            type: 'checkbox',
+            checked,
+            disabled: !settings.writable || pending.includes(keyName),
+            'aria-describedby': descId,
+            style: { accentColor: 'var(--dsw-alias-brand-primary)' },
+            onChange: event => onToggle(event.target.checked),
+          }),
+          h('span', { style: subLabelStyle }, t(labelKey)),
+        ),
+        h('p', { id: descId, style: textStyle }, t(helpKey)),
+        extra || null,
+      )
+
+      children.push(h('hr', { key: 'sep-core', style: { border: 0, borderTop: '1px solid var(--dsw-alias-border-l2)', margin: '4px 0' } }))
+
+      children.push(checkRow(
+        'proxyMode',
+        vals.proxyMode === 'env',
+        'proxyLabel',
+        'proxyHelp',
+        proxyDescId,
+        checked => store.setField('proxyMode', checked ? 'env' : 'off'),
+        h('p', { style: { ...textStyle, fontSize: 12 } }, t('proxyBoundary')),
       ))
-      children.push(h('p', { key: 'history-help', id: historyDescId, style: textStyle }, t('historyPreviewHelp')))
+
+      children.push(checkRow(
+        'historyMessagePreview',
+        Boolean(vals.historyMessagePreview),
+        'historyPreviewLabel',
+        'historyPreviewHelp',
+        historyDescId,
+        checked => store.setField('historyMessagePreview', checked),
+      ))
+
+      children.push(checkRow(
+        'githubCliPrivate',
+        Boolean(vals.githubCliPrivate),
+        'githubCliLabel',
+        'githubCliHelp',
+        ghDescId,
+        checked => store.setField('githubCliPrivate', checked),
+      ))
+
+      const diag = settings.diag
+      const diagNodes = []
+      if (diag.status === 'ready' && diag.data) {
+        const d = diag.data
+        const authLabel = item => !item?.found ? t('diagMissing') : item.auth === 'authenticated' ? t('diagAuthOk') : t('diagAuthFail')
+        diagNodes.push(h('div', { key: 'diag-summary', style: { display: 'grid', gap: 4, ...textStyle } },
+          h('span', null, `lark-cli: ${authLabel(d.larkCli)}`),
+          h('span', null, `gh CLI: ${authLabel(d.ghCli)}`),
+          h('span', null, `${t('diagProxyLabel')}: ${t(`proxyStatus_${d.proxyStatus}`) || d.proxyStatus}`),
+          h('span', null, `${t('diagCacheLabel')}: ${d.cacheEntries ?? 0}`),
+        ))
+      } else if (diag.status === 'error') {
+        diagNodes.push(h('p', { key: 'diag-err', style: textStyle }, t('diagError')))
+      }
+
+      const tr = settings.testResult
+      let testSummaryNode = null
+      if (tr.status === 'ready' && tr.data) {
+        const dbg = tr.data.debug
+        const dbgSuffix = dbg ? ` [${dbg.source}, ${dbg.cacheHit ? 'cache' : 'live'}, ${dbg.elapsedMs}ms]` : ''
+        testSummaryNode = h('p', { key: 'test-ok', style: textStyle },
+          tr.data.ok ? `${tr.data.title}${dbgSuffix}` : `${t('testUnavailable')}${dbgSuffix}`)
+      } else if (tr.status === 'error') {
+        testSummaryNode = h('p', { key: 'test-err', style: textStyle }, t('testUnavailable'))
+      }
+
+      children.push(h('div', { key: 'diag-box', style: sectionCardStyle },
+        h('div', { style: subLabelStyle }, t('diagTitle')),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
+          h('button', {
+            type: 'button', style: buttonStyle,
+            disabled: diag.status === 'loading',
+            onClick: () => store.checkDiagnostics?.(),
+          }, diag.status === 'loading' ? t('diagChecking') : t('diagCheckBtn')),
+          h('button', {
+            type: 'button', style: buttonStyle,
+            disabled: settings.cacheStatus === 'clearing',
+            onClick: () => store.clearServerCache?.(),
+          }, settings.cacheStatus === 'clearing' ? t('cacheClearing') : settings.cacheStatus === 'cleared' ? t('cacheCleared') : t('cacheClearBtn')),
+        ),
+        ...diagNodes,
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
+          h('input', {
+            type: 'url',
+            value: settings.testUrl,
+            placeholder: t('testUrlPlaceholder'),
+            style: inputStyle,
+            onChange: event => store.setTestUrl?.(event.target.value),
+          }),
+          h('button', {
+            type: 'button', style: buttonStyle,
+            disabled: tr.status === 'loading' || !settings.testUrl.trim(),
+            onClick: () => store.runTestLookup?.(),
+          }, tr.status === 'loading' ? t('testRunning') : t('testBtn')),
+        ),
+        testSummaryNode,
+      ))
+
+      const larkValue = settings.drafts.larkCliPath !== null ? settings.drafts.larkCliPath : vals.larkCliPath
+      const ignoredValue = settings.drafts.ignoredDomains !== null ? settings.drafts.ignoredDomains : vals.ignoredDomains
+
+      children.push(h('details', { key: 'advanced-box', style: sectionCardStyle },
+        h('summary', { style: { ...subLabelStyle, cursor: 'pointer' } }, t('advancedSummary')),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 } },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(vals.atRecentLinks),
+            disabled: !settings.writable || pending.includes('atRecentLinks'),
+            style: { accentColor: 'var(--dsw-alias-brand-primary)' },
+            onChange: event => store.setField('atRecentLinks', event.target.checked),
+          }),
+          h('span', { style: subLabelStyle }, t('atRecentLinksLabel')),
+        ),
+        h('p', { style: textStyle }, t('atRecentLinksHelp')),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(vals.stripTrackingParams),
+            disabled: !settings.writable || pending.includes('stripTrackingParams'),
+            style: { accentColor: 'var(--dsw-alias-brand-primary)' },
+            onChange: event => store.setField('stripTrackingParams', event.target.checked),
+          }),
+          h('span', { style: subLabelStyle }, t('stripTrackingLabel')),
+        ),
+        h('p', { style: textStyle }, t('stripTrackingHelp')),
+        h('div', { style: { display: 'grid', gap: 4 } },
+          h('span', { style: subLabelStyle }, t('larkCliPathLabel')),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('input', {
+              type: 'text',
+              value: larkValue,
+              placeholder: '/opt/homebrew/bin/lark-cli',
+              disabled: !settings.writable || pending.includes('larkCliPath'),
+              style: inputStyle,
+              onChange: event => store.setTextDraft?.('larkCliPath', event.target.value),
+            }),
+            h('button', {
+              type: 'button', style: buttonStyle,
+              disabled: !settings.writable || pending.includes('larkCliPath') || larkValue === vals.larkCliPath,
+              onClick: () => store.setField('larkCliPath', larkValue.trim()),
+            }, t('save')),
+          ),
+        ),
+        h('div', { style: { display: 'grid', gap: 4 } },
+          h('span', { style: subLabelStyle }, t('ignoredDomainsLabel')),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('input', {
+              type: 'text',
+              value: ignoredValue,
+              placeholder: 'intranet.example.com, internal.site',
+              disabled: !settings.writable || pending.includes('ignoredDomains'),
+              style: inputStyle,
+              onChange: event => store.setTextDraft?.('ignoredDomains', event.target.value),
+            }),
+            h('button', {
+              type: 'button', style: buttonStyle,
+              disabled: !settings.writable || pending.includes('ignoredDomains') || ignoredValue === vals.ignoredDomains,
+              onClick: () => store.setField('ignoredDomains', ignoredValue.trim()),
+            }, t('save')),
+          ),
+        ),
+      ))
     }
 
     return h('div', { style: { display: 'grid', gap: 12, color: 'var(--dsw-alias-label-primary)' } }, children)
@@ -561,8 +873,6 @@ export function createDnsConfigUi(require) {
       return t(host.kind !== 'ready' ? 'summaryDescription' : host.value ? 'summaryOn' : 'summaryOff')
     }
     if (view !== 'page') return null
-    // Never create a page-owned controller as a fallback: that would lose an
-    // unresolved write when the page unmounts. The parent must provide a store.
     if (!store) return h('div', { style: { display: 'grid', gap: 12 } },
       h('p', { style: textStyle }, t('disclosure')),
       h('p', { role: 'status', style: textStyle }, t('unavailable')),

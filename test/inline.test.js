@@ -728,4 +728,19 @@ test('pasteBatch fires delayed (>250ms) progress notifications and supports retr
   assert.deepEqual(s.chips.map(c => c.reference.label), ['Title One', 'Title Two'])
 })
 
+test('parseLink strips known tracking parameters by default and respects stripTrackingParams and ignoredDomains options', () => {
+  const tracked = 'https://www.bilibili.com/video/BV1N7DCBtEkh/?spm_id_from=333.1007&vd_source=abc123&p=2&utm_source=share#reply'
+  const stripped = plugin.parseLink(tracked)
+  assert.equal(stripped.ref, 'https://www.bilibili.com/video/BV1N7DCBtEkh/?p=2#reply')
+  assert.equal(stripped.lookup, 'https://www.bilibili.com/video/BV1N7DCBtEkh/?p=2')
+
+  const kept = plugin.parseLink(tracked, { stripTrackingParams: false })
+  assert.equal(kept.ref, tracked)
+
+  assert.equal(plugin.parseLink('https://sub.intranet.org/doc', { ignoredDomains: 'intranet.org, other.net' }), null)
+  assert.equal(plugin.parseLink('https://intranet.org/doc', { ignoredDomains: '*.intranet.org' }), null)
+  assert.ok(plugin.parseLink('https://not-intranet.org/doc', { ignoredDomains: 'intranet.org' }))
+})
+
+
 

@@ -1,7 +1,7 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.6.0",
-  "description": "Preview one or multiple pasted links (up to 30 per paste) as inline icons and titles in the DeepSeek Harness composer. Supports Feishu/Lark (docs, wiki, minutes, sheets, base, slides, tasks), WeChat articles, Bilibili, GitHub, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and accessible public webpages; copying or sending keeps the original URLs.",
+  "version": "0.7.0",
+  "description": "Preview links as inline platform icons and titles in the DeepSeek Harness composer and conversation messages/queue, plus 0ms `@` recent link reuse. Supports Feishu/Lark (docs, wiki, minutes, sheets, base, slides, tasks), WeChat articles, Bilibili (incl. b23.tv), GitHub (optional gh CLI private fallback), ModelScope, OpenReview, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and public webpages, with optional loopback HTTP proxy, layered settings, and diagnostics.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",
   "repository": {
@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/mark-qtech/dsh-inline-link-preview/issues"
   },
-  "keywords": ["deepseek-harness", "dsh-plugin", "link-preview", "composer", "feishu", "lark", "github", "npm", "wechat"],
+  "keywords": ["deepseek-harness", "dsh-plugin", "link-preview", "composer", "feishu", "lark", "github", "bilibili", "modelscope", "openreview", "npm", "wechat"],
   "type": "module",
   "engines": {
     "node": ">=22",
@@ -38,8 +38,10 @@
   },
   "files": [
     "index.js",
+    "cli-process.js",
     "feishu-process.js",
     "link-policy.js",
+    "recent-links.js",
     "npm-adapter.js",
     "video-adapter.js",
     "web-adapter.js",
@@ -49,6 +51,8 @@
     "public-fetch.js",
     "composer.js",
     "client.js",
+    "net/*.js",
+    "adapters/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

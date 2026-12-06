@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { IncomingMessage, ServerResponse, createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import test from 'node:test'
-import { apply, buildCliCandidates, Config, createCliResolver, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
+import { apply, buildCliCandidates, Config, createCacheClearHandler, createCliResolver, createDiagnosticsHandler, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
 import { parseLink } from '../link-policy.js'
 
 const doc = 'https://team.feishu.cn/docx/ExampleDoc0001'
@@ -1289,14 +1289,15 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.6.0, engines.dsh <0.2.4-0, and excludes test/build artifacts from files', () => {
+test('package.json declares 0.7.0, engines.dsh <0.2.4-0, and includes M3 modular runtime files', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.7.0')
   assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
-  assert.equal(pkg.files.includes('client.js'), true)
-  assert.equal(pkg.files.includes('user-text.js'), true)
+  for (const required of ['client.js', 'user-text.js', 'recent-links.js', 'cli-process.js', 'net/*.js', 'adapters/*.js']) {
+    assert.equal(pkg.files.includes(required), true, required)
+  }
 })
 
 test('createMetadataLookup routes b23.tv single-hop redirects into verified Bilibili JSON and fails closed on non-Bilibili targets', async () => {
@@ -1353,5 +1354,166 @@ test('createMetadataLookup strips known site suffixes on generic web HTML based 
   const res = await lookup(parseLink('https://juejin.cn/post/7123456789012345678'))
   assert.deepEqual(res, { ok: true, kind: 'web', title: '深入浅出 React 19 编译器原理' })
 })
+
+test('createDiagnosticsHandler and createCacheClearHandler enforce auth/methods and report CLI, proxy, and cache state', async () => {
+  let resetCalls = 0
+  let proxyMode = 'env'
+  let env = { HTTPS_PROXY: 'http://127.0.0.1:7890' }
+  const metadataFor = async () => ({ ok: true, kind: 'web', title: 'X' })
+  metadataFor.stats = () => ({ cacheSize: resetCalls ? 0 : 7, verifiedCacheSize: 2 })
+  metadataFor.reset = () => { resetCalls++ }
+
+  const diag = createDiagnosticsHandler(makeCtx(owner), {
+    metadataFor,
+    getDnsFallback: () => true,
+    getProxyMode: () => proxyMode,
+    getGithubCliPrivate: () => true,
+    getEnv: () => env,
+    probeLarkCli: async () => ({ found: true, auth: 'authenticated' }),
+    probeGhCli: async () => ({ found: true, auth: 'unauthenticated' }),
+  })
+  const clear = createCacheClearHandler(makeCtx(owner), metadataFor)
+
+  const runReq = async (handler, method, headers = { 'x-dsh-inline-preview': '1' }) => {
+    const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, end(s) { this.body = s && JSON.parse(s) } }
+    await handler({ url: '/feishu-link-preview/diagnostics', method, headers }, res)
+    return res
+  }
+
+  // Auth / method enforcement.
+  assert.equal((await runReq(diag, 'POST')).statusCode, 405)
+  assert.equal((await runReq(diag, 'GET', {})).statusCode, 403)
+  assert.equal((await runReq(diag, 'GET', { 'sec-fetch-site': 'cross-site', 'x-dsh-inline-preview': '1' })).statusCode, 403)
+  assert.equal((await runReq(diag, 'HEAD', {})).statusCode, 200)
+  assert.equal((await runReq(clear, 'GET')).statusCode, 405)
+  assert.equal((await runReq(clear, 'POST', {})).statusCode, 403)
+
+  const diagRes = await runReq(diag, 'GET')
+  assert.equal(diagRes.statusCode, 200)
+  assert.deepEqual(diagRes.body, {
+    ok: true,
+    larkCli: { found: true, auth: 'authenticated' },
+    ghCli: { found: true, auth: 'unauthenticated' },
+    dnsFallback: true,
+    proxyMode: 'env',
+    proxyStatus: 'active-loopback',
+    githubCliPrivate: true,
+    cacheEntries: 7,
+  })
+
+  env = { HTTPS_PROXY: 'http://10.0.0.1:7890' }
+  assert.equal((await runReq(diag, 'GET')).body.proxyStatus, 'rejected-non-loopback')
+  proxyMode = 'off'
+  assert.equal((await runReq(diag, 'GET')).body.proxyStatus, 'off')
+
+  const clearRes = await runReq(clear, 'POST')
+  assert.equal(clearRes.statusCode, 200)
+  assert.deepEqual(clearRes.body, { ok: true, cleared: true })
+  assert.equal(resetCalls, 1)
+  assert.equal((await runReq(diag, 'GET')).body.cacheEntries, 0)
+})
+
+test('debug=1 includes metadata source & timing while normal responses preserve strict keys', async () => {
+  const lookup = createMetadataLookup({
+    async readHtml(url) {
+      return { url, contentType: 'text/html', html: '<html><head><title>Plain Web Title</title></head></html>' }
+    },
+  })
+  const handler = createHandler(makeCtx(owner), lookup, { getPolicyOptions: () => ({ ignoredDomains: 'blocked.org' }) })
+  const callUrl = async rawUrl => {
+    const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, end(s) { this.body = s && JSON.parse(s) } }
+    await handler({ url: rawUrl, method: 'GET', headers: { 'x-dsh-inline-preview': '1' } }, res)
+    return res
+  }
+
+  const normal = await callUrl('/feishu-link-preview?url=' + encodeURIComponent('https://example.org/hello'))
+  assert.deepEqual(Object.keys(normal.body).sort(), ['kind', 'ok', 'title'])
+
+  const debugHit = await callUrl('/feishu-link-preview?url=' + encodeURIComponent('https://example.org/hello') + '&debug=1')
+  assert.equal(debugHit.statusCode, 200)
+  assert.equal(debugHit.body.ok, true)
+  assert.equal(debugHit.body.debug.source, 'html')
+  assert.equal(debugHit.body.debug.cacheHit, true)
+
+  const rejectedDebug = await callUrl('/feishu-link-preview?url=' + encodeURIComponent('https://sub.blocked.org/p') + '&debug=1')
+  assert.equal(rejectedDebug.statusCode, 400)
+  assert.equal(rejectedDebug.body.error, 'invalid-url')
+  assert.equal(rejectedDebug.body.debug.source, 'rejected-by-policy')
+})
+
+test('createMetadataLookup falls back to inspectGitHub only when githubCliPrivate is enabled and public HTML fails, capped at 2 concurrent calls', async () => {
+  let ghEnabled = false
+  let ghActive = 0, ghMax = 0, ghCalls = 0
+  const gate = Promise.withResolvers()
+  const lookup = createMetadataLookup({
+    githubCliPrivate: () => ghEnabled,
+    async readHtml() {
+      throw Error('private repo 404')
+    },
+    async inspectGitHub(url) {
+      ghCalls++
+      ghActive++
+      ghMax = Math.max(ghMax, ghActive)
+      try {
+        await gate.promise
+        return `Private Title for ${url.split('/').pop()}`
+      } finally {
+        ghActive--
+      }
+    },
+  })
+
+  // Disabled -> fails closed without calling inspectGitHub.
+  assert.deepEqual(await lookup(parseLink('https://github.com/org/private-repo-0')), { ok: false, error: 'unavailable' })
+  assert.equal(ghCalls, 0)
+
+  // Enabled -> invokes inspectGitHub on 3 private URLs; 3rd fails busy due to MAX_GH_INFLIGHT = 2.
+  lookup.reset()
+  ghEnabled = true
+  const p1 = lookup(parseLink('https://github.com/org/private-repo-1'))
+  const p2 = lookup(parseLink('https://github.com/org/private-repo-2'))
+  await new Promise(setImmediate)
+  assert.equal(ghActive, 2)
+  assert.deepEqual(await lookup(parseLink('https://github.com/org/private-repo-3')), { ok: false, error: 'unavailable' })
+  gate.resolve()
+  assert.equal((await p1).title, 'Private Title for private-repo-1')
+  assert.equal((await p2).title, 'Private Title for private-repo-2')
+  assert.equal(ghMax, 2)
+})
+
+test('apply registers diagnostics, cache-clear, and lookup routes, enforces policy options, and resets on volatile-update', async () => {
+  const routes = new Map()
+  const listeners = new Map()
+  const cfg = Config({ ignoredDomains: 'skip.org', stripTrackingParams: false, proxyMode: 'off' })
+  const ctx = {
+    connection: { admit: () => owner },
+    on(event, fn) { listeners.set(event, fn) },
+    effect(fn) { fn() },
+    webServer: {
+      register(desc) {
+        routes.set(desc.path, desc.handler)
+        return () => {}
+      },
+    },
+  }
+  apply(ctx, cfg)
+  assert.ok(routes.has('/feishu-link-preview/diagnostics'))
+  assert.ok(routes.has('/feishu-link-preview/cache/clear'))
+  assert.ok(routes.has('/feishu-link-preview'))
+
+  const callRoute = async (path, method = 'GET') => {
+    const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, end(s) { this.body = s && JSON.parse(s) } }
+    await routes.get(path.split('?')[0])({ url: path, method, headers: { 'x-dsh-inline-preview': '1' } }, res)
+    return res
+  }
+  assert.equal((await callRoute('/feishu-link-preview?url=' + encodeURIComponent('https://a.skip.org/x'))).statusCode, 400)
+  const trackedHead = await callRoute('/feishu-link-preview?url=' + encodeURIComponent('https://example.org/p?utm_source=x'), 'HEAD')
+  assert.equal(trackedHead.statusCode, 200)
+  listeners.get('loader/volatile-update')?.([['ignoredDomains']])
+  const clearRes = await callRoute('/feishu-link-preview/cache/clear', 'POST')
+  assert.equal(clearRes.statusCode, 200)
+  assert.equal(clearRes.body.cleared, true)
+})
+
 
 
