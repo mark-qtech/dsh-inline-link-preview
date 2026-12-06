@@ -1,7 +1,7 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.7.0",
-  "description": "Preview links as inline platform icons and titles in the DeepSeek Harness composer and conversation messages/queue, plus 0ms `@` recent link reuse. Supports Feishu/Lark (docs, wiki, minutes, sheets, base, slides, tasks), WeChat articles, Bilibili (incl. b23.tv), GitHub (optional gh CLI private fallback), ModelScope, OpenReview, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and public webpages, with optional loopback HTTP proxy, layered settings, and diagnostics.",
+  "version": "0.7.1",
+  "description": "Turn long URLs into clean 'icon + title' chips in the DeepSeek Harness composer and sent messages, plus instant @ recent-link reuse—while copying and sending always keep the original URLs (never attaches page body). Supports Feishu/Lark, WeChat, Bilibili (incl. b23.tv), GitHub, YouTube, arXiv, ModelScope, OpenReview, and 20+ sites.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",
   "repository": {

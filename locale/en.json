@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Inline link previews",
-    "description": "Paste one or multiple links to preview platform icons and titles in the composer, sent messages, and queue, with 0ms `@` recent-link reuse; copying or sending keeps the URLs. Supports Feishu/Lark, WeChat, Bilibili (incl. b23.tv), GitHub (optional gh CLI private fallback), ModelScope, OpenReview, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit and public pages. Includes smart fallback DNS (on by default), optional loopback HTTP proxy, diagnostics & test bench, and advanced filtering."
+    "description": "Turn long URLs into clean 'icon + title' chips: paste one or many links to preview titles in place, hover sent messages to inspect or copy URLs, and type @ to reuse recent links instantly—while copying and sending always keep original URLs without attaching page text. Supports Feishu/Lark, WeChat, Bilibili, GitHub, YouTube, arXiv, ModelScope, and 20+ sites."
   }
 }

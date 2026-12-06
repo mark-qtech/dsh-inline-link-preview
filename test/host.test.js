@@ -1289,13 +1289,13 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.7.0, engines.dsh <0.2.4-0, and includes M3 modular runtime files', () => {
+test('package.json declares 0.7.1, engines.dsh <0.2.4-0, and includes M3 modular runtime files and showcase assets', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.7.0')
+  assert.equal(pkg.version, '0.7.1')
   assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
-  for (const required of ['client.js', 'user-text.js', 'recent-links.js', 'cli-process.js', 'net/*.js', 'adapters/*.js']) {
+  for (const required of ['client.js', 'user-text.js', 'recent-links.js', 'cli-process.js', 'net/*.js', 'adapters/*.js', 'assets/*.png']) {
     assert.equal(pkg.files.includes(required), true, required)
   }
 })

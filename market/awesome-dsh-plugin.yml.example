@@ -4,7 +4,7 @@ name: mark-qtech/dsh-inline-link-preview
 category: ui
 icon: https://raw.githubusercontent.com/mark-qtech/dsh-inline-link-preview/main/assets/icon-180.png
 description:
-  en: 'Previews pasted links in the DeepSeek Harness composer and conversation messages/queue with platform SVG icons and clean titles, plus 0ms `@` recent-link reuse while always preserving original URLs on copy and send. Supports Feishu/Lark (via lark-cli), WeChat articles, Bilibili (incl. b23.tv), GitHub (optional gh CLI private fallback), ModelScope, OpenReview, Hugging Face, npm, PyPI, crates.io, RubyGems, arXiv, Wikipedia, Stack Exchange, YouTube, Vimeo, Spotify, Reddit, and public web pages, with HTTP/2 pooling, smart fallback DNS, optional loopback HTTP proxy, and diagnostics.'
-  zh: '在 DeepSeek Harness 输入框、已发送消息与队列中将链接就地渲染为「平台图标 + 干净标题」，并支持输入 @ 0ms 复用近期链接，复制和发送始终保留原网址。支持飞书 / Lark 全系资源（需 lark-cli）、微信公众号、B站（含 b23.tv）、GitHub（可选 gh CLI 查询私有页）、ModelScope、OpenReview、Hugging Face、npm、PyPI、crates.io、RubyGems、arXiv、Wikipedia、Stack Exchange、YouTube、Vimeo、Spotify、Reddit 及常见公开网页，提供 HTTP/2 连接池、智能备用 DNS、可选本机回环代理与状态诊断。'
+  en: 'Turn long URLs into clean "icon + title" chips in the DeepSeek Harness composer and sent messages, hover to inspect or copy URLs, and type @ to reuse recent links instantly—while copying and sending always keep original URLs without attaching page text. Supports Feishu/Lark (via lark-cli), WeChat, Bilibili (incl. b23.tv), GitHub, ModelScope, OpenReview, YouTube, arXiv, and 20+ sites.'
+  zh: '把 DeepSeek Harness 里冗长难认的网址自动变成清爽的「平台图标 + 标题」：粘贴即变标题、已发消息悬停看原链、输入 @ 秒选最近用过的链接；复制和发给 AI 的始终是原网址，绝不乱塞网页正文消耗 Token。支持飞书全系文档（需 lark-cli）、公众号、B站（含 b23.tv）、GitHub、ModelScope、OpenReview、arXiv、YouTube 等 20+ 平台与常见网页。'
 # 可选：仅在已上传、可公开下载此 GitHub Release 附件后启用。
-# tarball: https://github.com/mark-qtech/dsh-inline-link-preview/releases/download/v0.7.0/dsh-inline-link-preview-0.7.0.tgz
+# tarball: https://github.com/mark-qtech/dsh-inline-link-preview/releases/download/v0.7.1/dsh-inline-link-preview-0.7.1.tgz

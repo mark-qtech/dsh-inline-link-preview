@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "行内链接预览",
-    "description": "粘贴单条或多条链接，在输入框、已发送消息与队列原位极速显示平台图标和标题，并支持输入 @ 0ms 复用近期链接；复制和发送仍是原网址。支持飞书、公众号、B站（含 b23.tv）、GitHub（可选 gh CLI 查私有页）、ModelScope、OpenReview、Hugging Face、npm、PyPI、crates.io、RubyGems、arXiv、Wikipedia、Stack Exchange、YouTube、Vimeo、Spotify、Reddit 及常见公开网页。支持智能备用 DNS（默认开启）、可选本机回环 HTTP 代理、诊断与测试台及进阶策略设置。"
+    "description": "把冗长难认的网址自动变成清爽的「平台图标 + 标题」：粘贴链接原地变标题，已发消息悬停可看原网址，输入 @ 秒选最近用过的链接；复制和发给 AI 的始终是原网址，绝不乱塞网页正文消耗 Token。支持飞书全系文档、公众号、B站（含 b23.tv）、GitHub、YouTube、arXiv、ModelScope 等 20+ 平台与常见网页。"
   }
 }
