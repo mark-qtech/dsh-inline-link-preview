@@ -373,6 +373,7 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
   let current
   let currentSettings
   let controller
+  let proxyDraft = null
   let larkDraft = null
   let ignoredDraft = null
   let diagState = { status: 'idle', data: null }
@@ -399,7 +400,7 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
   }
 
   function sameHost(a, b) {
-    return a?.kind === b.kind && a?.value === b.value &&
+    return a?.kind === b.kind && a?.value === b?.value &&
       a?.revision === b?.revision && a?.writable === b?.writable
   }
 
@@ -416,6 +417,7 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
       values: {
         cloudflareDnsFallback: typeof val.cloudflareDnsFallback === 'boolean' ? val.cloudflareDnsFallback : true,
         proxyMode: val.proxyMode === 'env' ? 'env' : 'off',
+        proxyUrl: typeof val.proxyUrl === 'string' ? val.proxyUrl : '',
         historyMessagePreview: typeof val.historyMessagePreview === 'boolean' ? val.historyMessagePreview : false,
         githubCliPrivate: typeof val.githubCliPrivate === 'boolean' ? val.githubCliPrivate : false,
         larkCliPath: typeof val.larkCliPath === 'string' ? val.larkCliPath : '',
@@ -424,6 +426,7 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
         stripTrackingParams: typeof val.stripTrackingParams === 'boolean' ? val.stripTrackingParams : true,
       },
       drafts: {
+        proxyUrl: proxyDraft,
         larkCliPath: larkDraft,
         ignoredDomains: ignoredDraft,
       },
@@ -441,12 +444,14 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
     const av = a.values, bv = b.values
     return av.cloudflareDnsFallback === bv.cloudflareDnsFallback &&
       av.proxyMode === bv.proxyMode &&
+      av.proxyUrl === bv.proxyUrl &&
       av.historyMessagePreview === bv.historyMessagePreview &&
       av.githubCliPrivate === bv.githubCliPrivate &&
       av.larkCliPath === bv.larkCliPath &&
       av.ignoredDomains === bv.ignoredDomains &&
       av.atRecentLinks === bv.atRecentLinks &&
       av.stripTrackingParams === bv.stripTrackingParams &&
+      a.drafts.proxyUrl === b.drafts.proxyUrl &&
       a.drafts.larkCliPath === b.drafts.larkCliPath &&
       a.drafts.ignoredDomains === b.drafts.ignoredDomains &&
       a.diag === b.diag &&
@@ -533,6 +538,7 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
     try {
       const ok = await form.mutate([{ op: 'set', path: [key], value }], revision) === true
       if (ok) {
+        if (key === 'proxyUrl') proxyDraft = null
         if (key === 'larkCliPath') larkDraft = null
         if (key === 'ignoredDomains') ignoredDraft = null
       }
@@ -547,7 +553,8 @@ function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeo
 
   function setTextDraft(key, value) {
     if (!alive) return
-    if (key === 'larkCliPath') larkDraft = String(value ?? '')
+    if (key === 'proxyUrl') proxyDraft = String(value ?? '')
+    else if (key === 'larkCliPath') larkDraft = String(value ?? '')
     else if (key === 'ignoredDomains') ignoredDraft = String(value ?? '')
     publishSettings()
   }
@@ -748,10 +755,10 @@ function createDnsConfigUi(require) {
       : {
           kind: 'unavailable', writable: false, pendingKeys: [],
           values: {
-            proxyMode: 'off', historyMessagePreview: false, githubCliPrivate: false,
+            proxyMode: 'off', proxyUrl: '', historyMessagePreview: false, githubCliPrivate: false,
             larkCliPath: '', ignoredDomains: '', atRecentLinks: true, stripTrackingParams: true,
           },
-          drafts: { larkCliPath: null, ignoredDomains: null },
+          drafts: { proxyUrl: null, larkCliPath: null, ignoredDomains: null },
           diag: { status: 'idle', data: null }, cacheStatus: 'idle', testUrl: '', testResult: { status: 'idle', data: null },
         }
 
@@ -825,6 +832,7 @@ function createDnsConfigUi(require) {
 
       children.push(h('hr', { key: 'sep-core', style: { border: 0, borderTop: '1px solid var(--dsw-alias-border-l2)', margin: '4px 0' } }))
 
+      const proxyValue = settings.drafts.proxyUrl !== null ? settings.drafts.proxyUrl : (vals.proxyUrl ?? '')
       children.push(checkRow(
         'proxyMode',
         vals.proxyMode === 'env',
@@ -832,7 +840,29 @@ function createDnsConfigUi(require) {
         'proxyHelp',
         proxyDescId,
         checked => store.setField('proxyMode', checked ? 'env' : 'off'),
-        h('p', { style: { ...textStyle, fontSize: 12 } }, t('proxyBoundary')),
+        h('div', { style: { display: 'grid', gap: 6 } },
+          vals.proxyMode === 'env'
+            ? h('div', { style: { display: 'grid', gap: 4 } },
+                h('span', { style: subLabelStyle }, t('proxyUrlLabel')),
+                h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+                  h('input', {
+                    type: 'url',
+                    value: proxyValue,
+                    placeholder: 'http://127.0.0.1:7890',
+                    disabled: !settings.writable || pending.includes('proxyUrl'),
+                    style: inputStyle,
+                    onChange: event => store.setTextDraft?.('proxyUrl', event.target.value),
+                  }),
+                  h('button', {
+                    type: 'button', style: buttonStyle,
+                    disabled: !settings.writable || pending.includes('proxyUrl') || proxyValue.trim() === (vals.proxyUrl ?? ''),
+                    onClick: () => store.setField('proxyUrl', proxyValue.trim()),
+                  }, t('save')),
+                ),
+              )
+            : null,
+          h('p', { style: { ...textStyle, fontSize: 12 } }, t('proxyBoundary')),
+        ),
       ))
 
       children.push(checkRow(
@@ -1156,14 +1186,6 @@ function createLazyPreviewQueue({ readTitle, titleStore, parseLink, concurrency 
 function createLinkUserText(require, parseLink) {
   const React = require('react')
   const h = React.createElement
-  let cachedHoverCard
-
-  function getHoverCard() {
-    if (cachedHoverCard !== undefined) return cachedHoverCard
-    const mod = tryRequire(require, '@deepseek-ai/dsh-client-ui-primitives/client', '@deepseek-ai/dsh-client-ui-primitives')
-    cachedHoverCard = mod && typeof mod.HoverCard === 'function' ? mod.HoverCard : null
-    return cachedHoverCard
-  }
 
   const PLATFORM_GLYPHS = {
     feishu: { color: '#1456f0', paths: [['rect', { x: 2, y: 2, width: 12, height: 12, rx: 3, fill: 'currentColor', opacity: 0.14 }], ['path', { d: 'M4.5 5.2L9.6 3.6l1.9 3.1-3.8 1.5zM4.5 8.8l5-1.9 2 3-5.2 2.5z', fill: 'currentColor' }]] },
@@ -1285,13 +1307,16 @@ function createLinkUserText(require, parseLink) {
     }
   }
 
-  function createLinkUserTextNode({ titleStore, lazyQueue, observer, getHistoryPreviewEnabled, getLabels, configStore }) {
-    return function LinkUserTextNode({ node, raw, interactive = false }) {
+  function createLinkUserTextNode({ titleStore, lazyQueue, observer, getHistoryPreviewEnabled, getLabels, configStore, openExternalUrl }) {
+    void getLabels
+    return function LinkUserTextNode({ node, raw, interactive = false, sessionId, useContextMenu }) {
       const data = node?.data ?? {}
       const ref = typeof data.ref === 'string' && data.ref ? data.ref : (typeof raw === 'string' ? raw : '')
       const lookupUrl = typeof data.lookup === 'string' && data.lookup ? data.lookup : ref
       const platform = typeof data.platform === 'string' ? data.platform : detectPlatform(data.kind, ref)
       const anchorRef = typeof React.useRef === 'function' ? React.useRef(null) : null
+      const hasState = typeof React.useState === 'function'
+      const [active, setActive] = hasState ? React.useState(false) : [false, null]
 
       const title = typeof React.useSyncExternalStore === 'function' && titleStore
         ? React.useSyncExternalStore(titleStore.subscribe, () => titleStore.get(lookupUrl), () => titleStore.get(lookupUrl))
@@ -1314,27 +1339,21 @@ function createLinkUserText(require, parseLink) {
       }
 
       const displayLabel = title || compactUrlLabel(ref)
-      const labels = typeof getLabels === 'function' ? getLabels() : { copyUrl: 'Copy URL', copied: 'Copied', openHint: 'Open link' }
       const nativeTitle = title ? `${title}\n${ref}` : ref
-      const HoverCard = getHoverCard()
+      const parsedLink = parseLink(ref)
+      const safeRef = parsedLink ? parsedLink.ref : ''
 
       const chipStyle = {
         display: 'inline',
         maxWidth: '100%',
         margin: '0 2px',
-        color: 'var(--dsw-alias-state-business-primary)',
+        color: 'var(--dsw-alias-link, var(--dsw-alias-state-business-primary))',
         fontWeight: 500,
         whiteSpace: 'inherit',
         overflowWrap: 'anywhere',
         textAlign: 'inherit',
-      }
-      const buttonStyle = {
-        ...chipStyle,
-        background: 'none',
-        border: 'none',
-        padding: 0,
-        font: 'inherit',
-        cursor: 'pointer',
+        textDecoration: interactive && active ? 'underline dotted currentColor' : 'none',
+        textUnderlineOffset: '3px',
       }
 
       const children = [
@@ -1342,55 +1361,74 @@ function createLinkUserText(require, parseLink) {
         displayLabel,
       ]
 
-      const anchor = interactive
-        ? h('button', {
-            ref: anchorRef,
-            type: 'button',
-            'data-ref-chip': 'link-preview',
-            'data-platform': platform,
-            title: HoverCard ? undefined : nativeTitle,
-            style: buttonStyle,
-            onClick: event => {
-              if (event.detail > 1 || (event.detail !== 0 && event.currentTarget?.ownerDocument?.getSelection?.()?.isCollapsed === false)) return
-              const link = parseLink(ref)
-              if (link) window.open(link.ref, '_blank', 'noopener,noreferrer')
-            },
-          }, ...children)
-        : h('span', {
-            ref: anchorRef,
-            'data-ref-chip': 'link-preview',
-            'data-platform': platform,
-            title: HoverCard ? undefined : nativeTitle,
-            style: chipStyle,
-          }, ...children)
+      if (interactive && safeRef) {
+        let triggerProps = {}
+        if (sessionId && typeof useContextMenu === 'function') {
+          try {
+            const bindings = useContextMenu()
+            if (bindings && typeof bindings.getTriggerProps === 'function') {
+              triggerProps = bindings.getTriggerProps(() => ({
+                kind: 'url',
+                value: { sessionId, url: safeRef },
+              })) ?? {}
+            }
+          } catch {}
+        }
+        const {
+          onPointerEnter: triggerPointerEnter,
+          onPointerLeave: triggerPointerLeave,
+          onFocus: triggerFocus,
+          onBlur: triggerBlur,
+          ...restTriggerProps
+        } = triggerProps
 
-      if (!HoverCard) return anchor
+        return h('a', {
+          ref: anchorRef,
+          href: safeRef,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          'data-ref-chip': 'link-preview',
+          'data-platform': platform,
+          title: nativeTitle,
+          style: { ...chipStyle, cursor: 'pointer' },
+          ...restTriggerProps,
+          onPointerEnter: event => {
+            triggerPointerEnter?.(event)
+            setActive?.(true)
+          },
+          onPointerLeave: event => {
+            triggerPointerLeave?.(event)
+            setActive?.(false)
+          },
+          onFocus: event => {
+            triggerFocus?.(event)
+            setActive?.(true)
+          },
+          onBlur: event => {
+            triggerBlur?.(event)
+            setActive?.(false)
+          },
+          onClick: event => {
+            if (event.button !== undefined && event.button !== 0) return
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            if (event.detail > 1 || (event.detail !== 0 && event.currentTarget?.ownerDocument?.getSelection?.()?.isCollapsed === false)) {
+              event.preventDefault?.()
+              return
+            }
+            event.preventDefault?.()
+            if (typeof openExternalUrl === 'function') openExternalUrl(safeRef)
+            else window.open(safeRef, '_blank', 'noopener,noreferrer')
+          },
+        }, ...children)
+      }
 
-      const cardContent = h('div', {
-        style: { display: 'grid', gap: 4, maxWidth: 280, padding: '2px 0' },
-      },
-        title
-          ? h('div', { style: { fontWeight: 600, fontSize: 13, lineHeight: 1.35, color: 'var(--dsw-alias-label-primary)', wordBreak: 'break-word' } }, title)
-          : null,
-        h('div', {
-          style: { fontSize: 12, lineHeight: 1.35, color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
-        }, ref),
-        h('div', {
-          style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' },
-        }, labels.copyUrl),
-      )
-
-      return h(HoverCard, {
-        anchor,
-        content: cardContent,
-        inline: true,
-        fitContent: true,
-        grouped: true,
-        openDelayMs: 300,
-        copyText: ref,
-        copyLabel: labels.copyUrl,
-        copiedLabel: labels.copied,
-      })
+      return h('span', {
+        ref: anchorRef,
+        'data-ref-chip': 'link-preview',
+        'data-platform': platform,
+        title: nativeTitle,
+        style: chipStyle,
+      }, ...children)
     }
   }
 
@@ -1486,7 +1524,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
   const MAX_BATCH_LINKS = 30
   const MAX_BATCH_OCCURRENCES = 120
   const BUSY_RETRY_DELAYS_MS = [200, 500]
-  const PUBLIC_BATCH_CONCURRENCY = 6
+  const PUBLIC_BATCH_CONCURRENCY = 8
   const FEISHU_BATCH_CONCURRENCY = 2
   const URL_TOKEN_RE = /https?:\/\/[^\s\\<>\u0000-\u001f\u007f\ufffc"'`]+/giu
   const CJK_STOP_RE = /[，。！？；：、“”‘’（）【】《》「」『』…—–～〔〕〈〉·]/u
@@ -2090,8 +2128,9 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
         save: '保存', saving: '正在保存…', confirming: '等待确认…',
         notConfirmed: '尚未确认保存结果，写入可能仍会完成。请核对上次读取的状态后再决定是否重试。',
         saved: '已保存。', stillPending: '先前保存尚未返回，暂不允许重试；离开页面不会取消请求。',
-        proxyLabel: '启用本机 HTTP 代理（环境变量）',
-        proxyHelp: '默认关闭。仅当你在 Clash、Surge、v2ray 等本机代理软件下出现直连超时或打不开外网公开站时开启。开启后将读取环境变量 HTTPS_PROXY / HTTP_PROXY。',
+        proxyLabel: '启用本机回环 HTTP 代理',
+        proxyHelp: '默认关闭。开启后自动优先使用下方填写的本机代理地址、环境变量 HTTPS_PROXY / HTTP_PROXY，或 macOS / Windows 系统代理中的本机回环端口（适配 Clash、Surge、v2ray 等）。',
+        proxyUrlLabel: '自定义本机代理地址（可选，留空自动检测系统代理或环境变量）',
         proxyBoundary: '安全边界：仅允许本机回环地址（127.0.0.1 / localhost / [::1]）的 HTTP CONNECT 隧道；拒绝内网/远程代理与代理凭据，仍强制公网域名校验与严格 TLS 证书验证（支持 NO_PROXY）。',
         historyPreviewLabel: '历史消息与队列按需懒加载标题',
         historyPreviewHelp: '默认关闭：已发送消息与队列仅复用本机已有缓存渲染（零额外请求）。开启后，进入可视区域的未缓存链接将按低并发（≤3）懒加载标题。',
@@ -2138,8 +2177,9 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
         save: 'Save', saving: 'Saving…', confirming: 'Waiting for confirmation…',
         notConfirmed: 'The save could not be confirmed and may still complete. Review the last-read setting before retrying.',
         saved: 'Saved.', stillPending: 'The previous save has not returned; retries are blocked. Leaving the page does not cancel the request.',
-        proxyLabel: 'Use local loopback HTTP proxy (from environment)',
-        proxyHelp: 'Off by default. Enable only when running a local proxy tool such as Clash, Surge, or v2ray to reach public sites. Reads HTTPS_PROXY / HTTP_PROXY from the host environment.',
+        proxyLabel: 'Use local loopback HTTP proxy',
+        proxyHelp: 'Off by default. When enabled, automatically uses the custom loopback proxy below, HTTPS_PROXY / HTTP_PROXY from the environment, or the macOS / Windows system loopback proxy port (works with Clash, Surge, v2ray, etc.).',
+        proxyUrlLabel: 'Custom local proxy URL (optional; leave empty to auto-detect system proxy or env)',
         proxyBoundary: 'Security boundary: only loopback HTTP CONNECT proxies (127.0.0.1 / localhost / [::1]) without embedded credentials are permitted. Public domain checks and strict TLS verification remain enforced (respects NO_PROXY).',
         historyPreviewLabel: 'Lazy-load titles in sent messages & queue',
         historyPreviewHelp: 'Off by default: sent messages and queue reuse local cached titles only (zero network requests). When enabled, uncached links entering the viewport lazy-fetch titles at concurrency <= 3.',
@@ -2251,6 +2291,23 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
       for (const listener of [...configSubscribers]) listener()
     }
 
+    const openExternalUrl = (url, scopeCtx = ctx) => {
+      const link = parseWithConfig(url) ?? parseLink(url)
+      if (!link) return false
+      try {
+        const forms = scopeCtx?.get?.('configForms') ?? ctx.get?.('configForms')
+        const linkOpening = forms?.get?.('ui-chat')?.getSnapshot?.()?.value?.linkOpening ?? 'sidebar'
+        const sidebarTabs = scopeCtx?.get?.('sidebarRightTabs') ?? ctx.get?.('sidebarRightTabs')
+        const sidebarRight = scopeCtx?.get?.('sidebarRight') ?? ctx.get?.('sidebarRight')
+        if (linkOpening !== 'new-tab' && sidebarTabs?.get?.('browser') !== undefined && typeof sidebarRight?.openTab === 'function') {
+          sidebarRight.openTab('browser', { params: { url: link.ref } })
+          return true
+        }
+      } catch {}
+      window.open(link.ref, '_blank', 'noopener,noreferrer')
+      return true
+    }
+
     // The bundle page does not supply a row form. Follow the same Host namespace
     // through the shared settings service, without making paste depend on it.
     const { ConfigSlot, createDnsConfigStore } = createDnsConfigUi(require)
@@ -2261,6 +2318,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
         return [
           Boolean(v.cloudflareDnsFallback),
           v.proxyMode === 'env' ? 'env' : 'off',
+          String(v.proxyUrl ?? ''),
           Boolean(v.githubCliPrivate),
           String(v.larkCliPath ?? ''),
           String(v.ignoredDomains ?? ''),
@@ -2353,7 +2411,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
               return () => configSubscribers.delete(listener)
             },
           },
-          getLabels: () => ({ copyUrl: t('copyUrl'), copied: t('copied'), openLink: t('openLink') }),
+          openExternalUrl: url => openExternalUrl(url, uiCtx),
         })
         uiCtx.effect(() => () => {
           lazyQueue.dispose()
@@ -2406,10 +2464,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
       },
       codec: { clipboardText: ref => ref, serialize: async ref => ref },
       openReference(_session, { ref }) {
-        const link = parseWithConfig(ref) ?? parseLink(ref)
-        if (!link) return false
-        window.open(link.ref, '_blank', 'noopener,noreferrer')
-        return true
+        return openExternalUrl(ref, ctx)
       },
     }
 
@@ -2432,14 +2487,17 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
         if (!binding || !card || !inputActions) return
         const input = ctx.get('conversation').input.for(binding.ctx)
         let pending
-        let announcedLoading = false
         const clearBanner = () => { if (hasState) setBatchBanner(null) }
         const cancel = () => {
           pending?.abort()
           pending = undefined
-          announcedLoading = false
           clearBanner()
         }
+        const stopState = typeof input.state?.subscribe === 'function'
+          ? input.state.subscribe(() => {
+              if (input.state.getSnapshot()?.phase !== 'plain') cancel()
+            })
+          : null
         function paste(event) {
           cancel()
           const editor = event.target?.closest?.('[data-composer-input][contenteditable="true"]')
@@ -2453,10 +2511,6 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
             session: binding.ctx, actions: inputActions, current, parse: parseWithConfig, cachedTitle, readTitle: readTitleCached, onResolved: recordRecent,
             unavailable: kind => input.notify('error', t(kind === 'mixed' ? 'mixed' : FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
             onProgress(info) {
-              if (!announcedLoading && info?.total >= 2) {
-                announcedLoading = true
-                input.notify('info', t('batchLoading').replace('{n}', String(info.total)))
-              }
               if (hasState) setBatchBanner({ kind: 'loading', ...info })
             },
             onBatchSettled(info) {
@@ -2476,7 +2530,14 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
                     pending = retryCtrl
                     clearBanner()
                     Promise.resolve(info.retry(retryCtrl.signal))
-                      .finally(() => { if (pending === retryCtrl) pending = undefined })
+                      .finally(() => {
+                        if (pending === retryCtrl) {
+                          pending = undefined
+                          if (hasState) setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+                        } else if (!pending && hasState) {
+                          setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+                        }
+                      })
                       .catch(() => {})
                   },
                 })
@@ -2487,13 +2548,21 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
           event.preventDefault()
           event.stopPropagation()
           pending = controller
-          result.finally(() => { if (pending === controller) pending = undefined }).catch(() => {})
+          result.finally(() => {
+            if (pending === controller) {
+              pending = undefined
+              if (hasState) setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+            } else if (!pending && hasState) {
+              setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+            }
+          }).catch(() => {})
         }
         // No public paste hook in 0.2.2: scope to this composer, never edit or style its DOM.
         card.addEventListener('paste', paste, CAPTURE)
         const stopWatching = watchInterruptions(card, card.ownerDocument.defaultView, cancel)
         return () => {
           cancel()
+          stopState?.()
           stopWatching()
           card.removeEventListener('paste', paste, CAPTURE)
         }
@@ -2502,6 +2571,13 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
       if (!batchBanner) {
         return React.createElement('span', { ref: marker, hidden: true, 'aria-hidden': true })
       }
+      const overlayWrapStyle = {
+        position: 'absolute',
+        left: 12,
+        bottom: 'calc(100% + 8px)',
+        zIndex: 30,
+        pointerEvents: 'auto',
+      }
       const pillStyle = {
         display: 'inline-flex',
         alignItems: 'center',
@@ -2509,29 +2585,33 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
         padding: '4px 10px',
         borderRadius: 999,
         fontSize: 12,
-        background: 'var(--dsw-alias-bg-layer-1)',
+        whiteSpace: 'nowrap',
+        background: 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1))',
+        backdropFilter: 'var(--dsw-menu-backdrop-filter, blur(12px))',
         border: '1px solid var(--dsw-alias-border-l2)',
         color: 'var(--dsw-alias-label-secondary)',
         boxShadow: '0 2px 8px rgba(0,0,0,0.08)',
       }
       if (batchBanner.kind === 'loading') {
-        return React.createElement('span', { ref: marker, style: pillStyle, role: 'status' },
-          `${t('batchLoading').replace('{n}', String(batchBanner.total))} (${batchBanner.done}/${batchBanner.total})`)
+        return React.createElement('span', { ref: marker, style: overlayWrapStyle },
+          React.createElement('span', { style: pillStyle, role: 'status' },
+            `${t('batchLoading').replace('{n}', String(batchBanner.total))} (${batchBanner.done}/${batchBanner.total})`))
       }
-      return React.createElement('span', { ref: marker, 'data-link-preview-retry': '1', style: pillStyle },
-        React.createElement('button', {
-          type: 'button',
-          onMouseDown: ev => { ev.preventDefault(); ev.stopPropagation(); batchBanner.runRetry() },
-          style: {
-            border: 'none',
-            background: 'none',
-            padding: 0,
-            color: 'var(--dsw-alias-state-business-primary)',
-            cursor: 'pointer',
-            font: 'inherit',
-            fontWeight: 500,
-          },
-        }, `${t('retry')} (${batchBanner.failed})`))
+      return React.createElement('span', { ref: marker, style: overlayWrapStyle },
+        React.createElement('span', { 'data-link-preview-retry': '1', style: pillStyle },
+          React.createElement('button', {
+            type: 'button',
+            onMouseDown: ev => { ev.preventDefault(); ev.stopPropagation(); batchBanner.runRetry() },
+            style: {
+              border: 'none',
+              background: 'none',
+              padding: 0,
+              color: 'var(--dsw-alias-state-business-primary)',
+              cursor: 'pointer',
+              font: 'inherit',
+              fontWeight: 500,
+            },
+          }, `${t('retry')} (${batchBanner.failed})`)))
     }
     ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, id: SOURCE, order: 10 }, PasteScope))
   }

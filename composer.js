@@ -16,7 +16,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
   const MAX_BATCH_LINKS = 30
   const MAX_BATCH_OCCURRENCES = 120
   const BUSY_RETRY_DELAYS_MS = [200, 500]
-  const PUBLIC_BATCH_CONCURRENCY = 6
+  const PUBLIC_BATCH_CONCURRENCY = 8
   const FEISHU_BATCH_CONCURRENCY = 2
   const URL_TOKEN_RE = /https?:\/\/[^\s\\<>\u0000-\u001f\u007f\ufffc"'`]+/giu
   const CJK_STOP_RE = /[，。！？；：、“”‘’（）【】《》「」『』…—–～〔〕〈〉·]/u
@@ -620,8 +620,9 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         save: '保存', saving: '正在保存…', confirming: '等待确认…',
         notConfirmed: '尚未确认保存结果，写入可能仍会完成。请核对上次读取的状态后再决定是否重试。',
         saved: '已保存。', stillPending: '先前保存尚未返回，暂不允许重试；离开页面不会取消请求。',
-        proxyLabel: '启用本机 HTTP 代理（环境变量）',
-        proxyHelp: '默认关闭。仅当你在 Clash、Surge、v2ray 等本机代理软件下出现直连超时或打不开外网公开站时开启。开启后将读取环境变量 HTTPS_PROXY / HTTP_PROXY。',
+        proxyLabel: '启用本机回环 HTTP 代理',
+        proxyHelp: '默认关闭。开启后自动优先使用下方填写的本机代理地址、环境变量 HTTPS_PROXY / HTTP_PROXY，或 macOS / Windows 系统代理中的本机回环端口（适配 Clash、Surge、v2ray 等）。',
+        proxyUrlLabel: '自定义本机代理地址（可选，留空自动检测系统代理或环境变量）',
         proxyBoundary: '安全边界：仅允许本机回环地址（127.0.0.1 / localhost / [::1]）的 HTTP CONNECT 隧道；拒绝内网/远程代理与代理凭据，仍强制公网域名校验与严格 TLS 证书验证（支持 NO_PROXY）。',
         historyPreviewLabel: '历史消息与队列按需懒加载标题',
         historyPreviewHelp: '默认关闭：已发送消息与队列仅复用本机已有缓存渲染（零额外请求）。开启后，进入可视区域的未缓存链接将按低并发（≤3）懒加载标题。',
@@ -668,8 +669,9 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         save: 'Save', saving: 'Saving…', confirming: 'Waiting for confirmation…',
         notConfirmed: 'The save could not be confirmed and may still complete. Review the last-read setting before retrying.',
         saved: 'Saved.', stillPending: 'The previous save has not returned; retries are blocked. Leaving the page does not cancel the request.',
-        proxyLabel: 'Use local loopback HTTP proxy (from environment)',
-        proxyHelp: 'Off by default. Enable only when running a local proxy tool such as Clash, Surge, or v2ray to reach public sites. Reads HTTPS_PROXY / HTTP_PROXY from the host environment.',
+        proxyLabel: 'Use local loopback HTTP proxy',
+        proxyHelp: 'Off by default. When enabled, automatically uses the custom loopback proxy below, HTTPS_PROXY / HTTP_PROXY from the environment, or the macOS / Windows system loopback proxy port (works with Clash, Surge, v2ray, etc.).',
+        proxyUrlLabel: 'Custom local proxy URL (optional; leave empty to auto-detect system proxy or env)',
         proxyBoundary: 'Security boundary: only loopback HTTP CONNECT proxies (127.0.0.1 / localhost / [::1]) without embedded credentials are permitted. Public domain checks and strict TLS verification remain enforced (respects NO_PROXY).',
         historyPreviewLabel: 'Lazy-load titles in sent messages & queue',
         historyPreviewHelp: 'Off by default: sent messages and queue reuse local cached titles only (zero network requests). When enabled, uncached links entering the viewport lazy-fetch titles at concurrency <= 3.',
@@ -781,6 +783,23 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       for (const listener of [...configSubscribers]) listener()
     }
 
+    const openExternalUrl = (url, scopeCtx = ctx) => {
+      const link = parseWithConfig(url) ?? parseLink(url)
+      if (!link) return false
+      try {
+        const forms = scopeCtx?.get?.('configForms') ?? ctx.get?.('configForms')
+        const linkOpening = forms?.get?.('ui-chat')?.getSnapshot?.()?.value?.linkOpening ?? 'sidebar'
+        const sidebarTabs = scopeCtx?.get?.('sidebarRightTabs') ?? ctx.get?.('sidebarRightTabs')
+        const sidebarRight = scopeCtx?.get?.('sidebarRight') ?? ctx.get?.('sidebarRight')
+        if (linkOpening !== 'new-tab' && sidebarTabs?.get?.('browser') !== undefined && typeof sidebarRight?.openTab === 'function') {
+          sidebarRight.openTab('browser', { params: { url: link.ref } })
+          return true
+        }
+      } catch {}
+      window.open(link.ref, '_blank', 'noopener,noreferrer')
+      return true
+    }
+
     // The bundle page does not supply a row form. Follow the same Host namespace
     // through the shared settings service, without making paste depend on it.
     const { ConfigSlot, createDnsConfigStore } = createDnsConfigUi(require)
@@ -791,6 +810,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         return [
           Boolean(v.cloudflareDnsFallback),
           v.proxyMode === 'env' ? 'env' : 'off',
+          String(v.proxyUrl ?? ''),
           Boolean(v.githubCliPrivate),
           String(v.larkCliPath ?? ''),
           String(v.ignoredDomains ?? ''),
@@ -883,7 +903,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
               return () => configSubscribers.delete(listener)
             },
           },
-          getLabels: () => ({ copyUrl: t('copyUrl'), copied: t('copied'), openLink: t('openLink') }),
+          openExternalUrl: url => openExternalUrl(url, uiCtx),
         })
         uiCtx.effect(() => () => {
           lazyQueue.dispose()
@@ -936,10 +956,7 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       },
       codec: { clipboardText: ref => ref, serialize: async ref => ref },
       openReference(_session, { ref }) {
-        const link = parseWithConfig(ref) ?? parseLink(ref)
-        if (!link) return false
-        window.open(link.ref, '_blank', 'noopener,noreferrer')
-        return true
+        return openExternalUrl(ref, ctx)
       },
     }
 
@@ -962,14 +979,17 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         if (!binding || !card || !inputActions) return
         const input = ctx.get('conversation').input.for(binding.ctx)
         let pending
-        let announcedLoading = false
         const clearBanner = () => { if (hasState) setBatchBanner(null) }
         const cancel = () => {
           pending?.abort()
           pending = undefined
-          announcedLoading = false
           clearBanner()
         }
+        const stopState = typeof input.state?.subscribe === 'function'
+          ? input.state.subscribe(() => {
+              if (input.state.getSnapshot()?.phase !== 'plain') cancel()
+            })
+          : null
         function paste(event) {
           cancel()
           const editor = event.target?.closest?.('[data-composer-input][contenteditable="true"]')
@@ -983,10 +1003,6 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
             session: binding.ctx, actions: inputActions, current, parse: parseWithConfig, cachedTitle, readTitle: readTitleCached, onResolved: recordRecent,
             unavailable: kind => input.notify('error', t(kind === 'mixed' ? 'mixed' : FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
             onProgress(info) {
-              if (!announcedLoading && info?.total >= 2) {
-                announcedLoading = true
-                input.notify('info', t('batchLoading').replace('{n}', String(info.total)))
-              }
               if (hasState) setBatchBanner({ kind: 'loading', ...info })
             },
             onBatchSettled(info) {
@@ -1006,7 +1022,14 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
                     pending = retryCtrl
                     clearBanner()
                     Promise.resolve(info.retry(retryCtrl.signal))
-                      .finally(() => { if (pending === retryCtrl) pending = undefined })
+                      .finally(() => {
+                        if (pending === retryCtrl) {
+                          pending = undefined
+                          if (hasState) setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+                        } else if (!pending && hasState) {
+                          setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+                        }
+                      })
                       .catch(() => {})
                   },
                 })
@@ -1017,13 +1040,21 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
           event.preventDefault()
           event.stopPropagation()
           pending = controller
-          result.finally(() => { if (pending === controller) pending = undefined }).catch(() => {})
+          result.finally(() => {
+            if (pending === controller) {
+              pending = undefined
+              if (hasState) setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+            } else if (!pending && hasState) {
+              setBatchBanner(prev => prev?.kind === 'loading' ? null : prev)
+            }
+          }).catch(() => {})
         }
         // No public paste hook in 0.2.2: scope to this composer, never edit or style its DOM.
         card.addEventListener('paste', paste, CAPTURE)
         const stopWatching = watchInterruptions(card, card.ownerDocument.defaultView, cancel)
         return () => {
           cancel()
+          stopState?.()
           stopWatching()
           card.removeEventListener('paste', paste, CAPTURE)
         }
@@ -1032,6 +1063,13 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
       if (!batchBanner) {
         return React.createElement('span', { ref: marker, hidden: true, 'aria-hidden': true })
       }
+      const overlayWrapStyle = {
+        position: 'absolute',
+        left: 12,
+        bottom: 'calc(100% + 8px)',
+        zIndex: 30,
+        pointerEvents: 'auto',
+      }
       const pillStyle = {
         display: 'inline-flex',
         alignItems: 'center',
@@ -1039,29 +1077,33 @@ export function composer(require, parseLink, createDnsConfigUi, userTextHelpers 
         padding: '4px 10px',
         borderRadius: 999,
         fontSize: 12,
-        background: 'var(--dsw-alias-bg-layer-1)',
+        whiteSpace: 'nowrap',
+        background: 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1))',
+        backdropFilter: 'var(--dsw-menu-backdrop-filter, blur(12px))',
         border: '1px solid var(--dsw-alias-border-l2)',
         color: 'var(--dsw-alias-label-secondary)',
         boxShadow: '0 2px 8px rgba(0,0,0,0.08)',
       }
       if (batchBanner.kind === 'loading') {
-        return React.createElement('span', { ref: marker, style: pillStyle, role: 'status' },
-          `${t('batchLoading').replace('{n}', String(batchBanner.total))} (${batchBanner.done}/${batchBanner.total})`)
+        return React.createElement('span', { ref: marker, style: overlayWrapStyle },
+          React.createElement('span', { style: pillStyle, role: 'status' },
+            `${t('batchLoading').replace('{n}', String(batchBanner.total))} (${batchBanner.done}/${batchBanner.total})`))
       }
-      return React.createElement('span', { ref: marker, 'data-link-preview-retry': '1', style: pillStyle },
-        React.createElement('button', {
-          type: 'button',
-          onMouseDown: ev => { ev.preventDefault(); ev.stopPropagation(); batchBanner.runRetry() },
-          style: {
-            border: 'none',
-            background: 'none',
-            padding: 0,
-            color: 'var(--dsw-alias-state-business-primary)',
-            cursor: 'pointer',
-            font: 'inherit',
-            fontWeight: 500,
-          },
-        }, `${t('retry')} (${batchBanner.failed})`))
+      return React.createElement('span', { ref: marker, style: overlayWrapStyle },
+        React.createElement('span', { 'data-link-preview-retry': '1', style: pillStyle },
+          React.createElement('button', {
+            type: 'button',
+            onMouseDown: ev => { ev.preventDefault(); ev.stopPropagation(); batchBanner.runRetry() },
+            style: {
+              border: 'none',
+              background: 'none',
+              padding: 0,
+              color: 'var(--dsw-alias-state-business-primary)',
+              cursor: 'pointer',
+              font: 'inherit',
+              fontWeight: 500,
+            },
+          }, `${t('retry')} (${batchBanner.failed})`)))
     }
     ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, id: SOURCE, order: 10 }, PasteScope))
   }

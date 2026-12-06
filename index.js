@@ -8,6 +8,7 @@ import { extractNpmTitle, parseNpmPage } from './npm-adapter.js'
 import {
   createDnsCache,
   createPublicBudget,
+  createSystemProxyDetector,
   inspectLoopbackProxy,
   isPublicPageUrl,
   readPublicHtml,
@@ -49,6 +50,7 @@ export const inject = ['webServer', 'connection']
 export const Config = z.object({
   cloudflareDnsFallback: z.boolean().default(true).volatile(),
   proxyMode: z.union(['off', 'env']).default('off').volatile(),
+  proxyUrl: z.string().default('').volatile(),
   historyMessagePreview: z.boolean().default(false).volatile(),
   githubCliPrivate: z.boolean().default(false).volatile(),
   larkCliPath: z.string().default('').volatile(),
@@ -299,6 +301,8 @@ export function createMetadataLookup({
   resolveRedirect = resolvePublicRedirect,
   publicDnsFallback = false,
   proxyMode = 'off',
+  proxyUrl = '',
+  resolveSystemProxy = null,
   githubCliPrivate = false,
   getPolicyOptions = () => ({}),
 } = {}) {
@@ -370,7 +374,7 @@ export function createMetadataLookup({
       const busy = { ok: false, error: 'busy' }
       return wantDebug ? { ...busy, debug: { source: 'busy', cacheHit: false, elapsedMs: 0 } } : busy
     }
-    let jobPublicDnsFallback, jobProxyMode, jobGhPrivate, policyOptions
+    let jobPublicDnsFallback, jobProxyMode, jobProxyUrl, jobGhPrivate, policyOptions
     try {
       const rawFallback = typeof publicDnsFallback === 'function' ? publicDnsFallback() : publicDnsFallback
       jobPublicDnsFallback = rawFallback === 'auto'
@@ -382,6 +386,8 @@ export function createMetadataLookup({
             : false
       const rawProxy = typeof proxyMode === 'function' ? proxyMode() : proxyMode
       jobProxyMode = rawProxy === 'env' ? 'env' : 'off'
+      const rawProxyUrl = typeof proxyUrl === 'function' ? proxyUrl() : proxyUrl
+      jobProxyUrl = typeof rawProxyUrl === 'string' ? rawProxyUrl.trim() : ''
       const rawGh = typeof githubCliPrivate === 'function' ? githubCliPrivate() : githubCliPrivate
       jobGhPrivate = rawGh === true
       policyOptions = typeof getPolicyOptions === 'function' ? (getPolicyOptions() ?? {}) : {}
@@ -451,13 +457,23 @@ export function createMetadataLookup({
         if (verified) verifiedWeb.delete(webAdapter.metadataUrl)
       }
       const hasAdapter = Boolean(npm || video || b23 || webAdapter)
+      let effectiveProxyUrl = jobProxyUrl
+      if (jobProxyMode === 'env' && !effectiveProxyUrl && typeof resolveSystemProxy === 'function') {
+        const envProbeUrl = key.startsWith('http://') && !hasAdapter ? new URL('http://example.com/') : new URL('https://github.com/')
+        if (inspectLoopbackProxy(process.env, envProbeUrl).status === 'unset') {
+          try {
+            effectiveProxyUrl = (await resolveSystemProxy(envProbeUrl.protocol)) || ''
+          } catch {}
+        }
+        job.controller.signal.throwIfAborted()
+      }
       const signal = hasAdapter ? AbortSignal.any([job.controller.signal, AbortSignal.timeout(ADAPTER_TIMEOUT_MS)]) : job.controller.signal
       const budget = hasAdapter ? createPublicBudget() : undefined
       if (npm) {
         try {
           const data = await readJson(npm.registryUrl, {
             allowUrl: url => url.href === npm.registryUrl,
-            publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache,
+            publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache,
           })
           signal.throwIfAborted()
           const title = extractNpmTitle(npm, data)
@@ -477,7 +493,7 @@ export function createMetadataLookup({
         try {
           const data = await readJson(video.metadataUrl, {
             allowUrl: url => url.href === video.metadataUrl,
-            publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache,
+            publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache,
           })
           signal.throwIfAborted()
           const title = extractVideoTitle(video, data)
@@ -498,7 +514,7 @@ export function createMetadataLookup({
         const locationHref = await resolveRedirect(b23.lookupUrl, {
           allowUrl: url => url.href === b23.lookupUrl,
           allowRedirectUrl: url => isPublicPageUrl(url) && /^(?:www\.|m\.)?bilibili\.com$/i.test(url.hostname),
-          publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache,
+          publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache,
         })
         signal.throwIfAborted()
         const resolvedVideo = parseBilibiliRedirectTarget(locationHref)
@@ -511,7 +527,7 @@ export function createMetadataLookup({
         if (verified) verifiedVideos.delete(resolvedVideo.metadataUrl)
         const data = await readJson(resolvedVideo.metadataUrl, {
           allowUrl: url => url.href === resolvedVideo.metadataUrl,
-          publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache,
+          publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache,
         })
         signal.throwIfAborted()
         const title = extractVideoTitle(resolvedVideo, data)
@@ -529,14 +545,14 @@ export function createMetadataLookup({
           if (webAdapter.mode === 'json') {
             const data = await readJson(webAdapter.metadataUrl, {
               allowUrl: url => url.href === webAdapter.metadataUrl,
-              publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache,
+              publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache,
             })
             signal.throwIfAborted()
             title = extractWebAdapterTitle(webAdapter, data)
           } else if (webAdapter.mode === 'html') {
             const page = await readHtml(webAdapter.metadataUrl, {
               allowUrl: url => url.href === webAdapter.metadataUrl,
-              publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache, stopAfterHead: true,
+              publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache, stopAfterHead: true,
             })
             signal.throwIfAborted()
             title = extractPageTitle(page.html, 'web', page.contentType)
@@ -556,7 +572,7 @@ export function createMetadataLookup({
       }
       try {
         const page = await readHtml(key, {
-          allowUrl, publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, signal, budget, dnsCache, stopAfterHead: target.kind !== 'wechat',
+          allowUrl, publicDnsFallback: jobPublicDnsFallback, proxyMode: jobProxyMode, proxyUrl: effectiveProxyUrl, signal, budget, dnsCache, stopAfterHead: target.kind !== 'wechat',
         })
         signal.throwIfAborted()
         let hostname = ''
@@ -705,6 +721,8 @@ export function createDiagnosticsHandler(ctx, {
   metadataFor,
   getDnsFallback = () => true,
   getProxyMode = () => 'off',
+  getProxyUrl = () => '',
+  resolveSystemProxy = null,
   getGithubCliPrivate = () => false,
   getEnv = () => process.env,
   probeLarkCli,
@@ -739,7 +757,14 @@ export function createDiagnosticsHandler(ctx, {
     const proxyMode = getProxyMode() === 'env' ? 'env' : 'off'
     let proxyStatus = 'off'
     if (proxyMode === 'env') {
-      const probed = inspectLoopbackProxy(getEnv(), new URL('https://github.com/'))
+      const configuredUrl = String(getProxyUrl?.() ?? '').trim()
+      let probed = inspectLoopbackProxy(getEnv(), new URL('https://github.com/'), configuredUrl)
+      if (probed.status === 'unset' && !configuredUrl && typeof resolveSystemProxy === 'function') {
+        try {
+          const detectedUrl = await resolveSystemProxy('https:')
+          if (detectedUrl) probed = inspectLoopbackProxy(getEnv(), new URL('https://github.com/'), detectedUrl)
+        } catch {}
+      }
       proxyStatus = probed.status === 'ok'
         ? 'active-loopback'
         : probed.status === 'rejected'
@@ -782,25 +807,35 @@ export function apply(ctx, config = Config({})) {
   const profileLarkResolver = createCliResolver({
     getOverridePath: () => typeof config.larkCliPath?.get === 'function' ? config.larkCliPath.get() : '',
   })
+  const systemProxyDetector = createSystemProxyDetector()
+  const readProxyUrl = () => typeof config.proxyUrl?.get === 'function' ? config.proxyUrl.get() : ''
   const metadataFor = createMetadataLookup({
     inspectDocument: (url, signal, options) => inspectFeishuWithResolver(profileLarkResolver, url, signal, options),
     publicDnsFallback: () => config.cloudflareDnsFallback.get() === true ? 'auto' : false,
     proxyMode: () => typeof config.proxyMode?.get === 'function' && config.proxyMode.get() === 'env' ? 'env' : 'off',
+    proxyUrl: readProxyUrl,
+    resolveSystemProxy: proto => systemProxyDetector.detect(proto),
     githubCliPrivate: () => typeof config.githubCliPrivate?.get === 'function' && config.githubCliPrivate.get() === true,
     getPolicyOptions,
   })
   const RESET_KEYS = new Set([
-    'cloudflareDnsFallback', 'proxyMode', 'githubCliPrivate', 'larkCliPath', 'ignoredDomains', 'stripTrackingParams',
+    'cloudflareDnsFallback', 'proxyMode', 'proxyUrl', 'githubCliPrivate', 'larkCliPath', 'ignoredDomains', 'stripTrackingParams',
   ])
   ctx.on('loader/volatile-update', paths => {
     if (Array.isArray(paths) && paths.some(path => Array.isArray(path) && RESET_KEYS.has(path[0]))) {
       if (paths.some(path => Array.isArray(path) && path[0] === 'larkCliPath')) {
         profileLarkResolver.invalidate()
       }
+      if (paths.some(path => Array.isArray(path) && (path[0] === 'proxyMode' || path[0] === 'proxyUrl'))) {
+        systemProxyDetector.invalidate()
+      }
       metadataFor.reset()
     }
   })
-  ctx.effect(() => () => metadataFor.reset(), 'link-preview: cancel pending lookups')
+  ctx.effect(() => () => {
+    systemProxyDetector.invalidate()
+    metadataFor.reset()
+  }, 'link-preview: cancel pending lookups')
   ctx.effect(
     () => ctx.webServer.register({
       kind: 'exact',
@@ -809,6 +844,8 @@ export function apply(ctx, config = Config({})) {
         metadataFor,
         getDnsFallback: () => config.cloudflareDnsFallback.get() === true,
         getProxyMode: () => typeof config.proxyMode?.get === 'function' ? config.proxyMode.get() : 'off',
+        getProxyUrl: readProxyUrl,
+        resolveSystemProxy: proto => systemProxyDetector.detect(proto),
         getGithubCliPrivate: () => typeof config.githubCliPrivate?.get === 'function' && config.githubCliPrivate.get() === true,
         probeLarkCli: () => defaultProbeCli({
           resolver: profileLarkResolver,

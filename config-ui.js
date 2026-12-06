@@ -259,6 +259,7 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
   let current
   let currentSettings
   let controller
+  let proxyDraft = null
   let larkDraft = null
   let ignoredDraft = null
   let diagState = { status: 'idle', data: null }
@@ -285,7 +286,7 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
   }
 
   function sameHost(a, b) {
-    return a?.kind === b.kind && a?.value === b.value &&
+    return a?.kind === b.kind && a?.value === b?.value &&
       a?.revision === b?.revision && a?.writable === b?.writable
   }
 
@@ -302,6 +303,7 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
       values: {
         cloudflareDnsFallback: typeof val.cloudflareDnsFallback === 'boolean' ? val.cloudflareDnsFallback : true,
         proxyMode: val.proxyMode === 'env' ? 'env' : 'off',
+        proxyUrl: typeof val.proxyUrl === 'string' ? val.proxyUrl : '',
         historyMessagePreview: typeof val.historyMessagePreview === 'boolean' ? val.historyMessagePreview : false,
         githubCliPrivate: typeof val.githubCliPrivate === 'boolean' ? val.githubCliPrivate : false,
         larkCliPath: typeof val.larkCliPath === 'string' ? val.larkCliPath : '',
@@ -310,6 +312,7 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
         stripTrackingParams: typeof val.stripTrackingParams === 'boolean' ? val.stripTrackingParams : true,
       },
       drafts: {
+        proxyUrl: proxyDraft,
         larkCliPath: larkDraft,
         ignoredDomains: ignoredDraft,
       },
@@ -327,12 +330,14 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     const av = a.values, bv = b.values
     return av.cloudflareDnsFallback === bv.cloudflareDnsFallback &&
       av.proxyMode === bv.proxyMode &&
+      av.proxyUrl === bv.proxyUrl &&
       av.historyMessagePreview === bv.historyMessagePreview &&
       av.githubCliPrivate === bv.githubCliPrivate &&
       av.larkCliPath === bv.larkCliPath &&
       av.ignoredDomains === bv.ignoredDomains &&
       av.atRecentLinks === bv.atRecentLinks &&
       av.stripTrackingParams === bv.stripTrackingParams &&
+      a.drafts.proxyUrl === b.drafts.proxyUrl &&
       a.drafts.larkCliPath === b.drafts.larkCliPath &&
       a.drafts.ignoredDomains === b.drafts.ignoredDomains &&
       a.diag === b.diag &&
@@ -419,6 +424,7 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     try {
       const ok = await form.mutate([{ op: 'set', path: [key], value }], revision) === true
       if (ok) {
+        if (key === 'proxyUrl') proxyDraft = null
         if (key === 'larkCliPath') larkDraft = null
         if (key === 'ignoredDomains') ignoredDraft = null
       }
@@ -433,7 +439,8 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
 
   function setTextDraft(key, value) {
     if (!alive) return
-    if (key === 'larkCliPath') larkDraft = String(value ?? '')
+    if (key === 'proxyUrl') proxyDraft = String(value ?? '')
+    else if (key === 'larkCliPath') larkDraft = String(value ?? '')
     else if (key === 'ignoredDomains') ignoredDraft = String(value ?? '')
     publishSettings()
   }
@@ -634,10 +641,10 @@ export function createDnsConfigUi(require) {
       : {
           kind: 'unavailable', writable: false, pendingKeys: [],
           values: {
-            proxyMode: 'off', historyMessagePreview: false, githubCliPrivate: false,
+            proxyMode: 'off', proxyUrl: '', historyMessagePreview: false, githubCliPrivate: false,
             larkCliPath: '', ignoredDomains: '', atRecentLinks: true, stripTrackingParams: true,
           },
-          drafts: { larkCliPath: null, ignoredDomains: null },
+          drafts: { proxyUrl: null, larkCliPath: null, ignoredDomains: null },
           diag: { status: 'idle', data: null }, cacheStatus: 'idle', testUrl: '', testResult: { status: 'idle', data: null },
         }
 
@@ -711,6 +718,7 @@ export function createDnsConfigUi(require) {
 
       children.push(h('hr', { key: 'sep-core', style: { border: 0, borderTop: '1px solid var(--dsw-alias-border-l2)', margin: '4px 0' } }))
 
+      const proxyValue = settings.drafts.proxyUrl !== null ? settings.drafts.proxyUrl : (vals.proxyUrl ?? '')
       children.push(checkRow(
         'proxyMode',
         vals.proxyMode === 'env',
@@ -718,7 +726,29 @@ export function createDnsConfigUi(require) {
         'proxyHelp',
         proxyDescId,
         checked => store.setField('proxyMode', checked ? 'env' : 'off'),
-        h('p', { style: { ...textStyle, fontSize: 12 } }, t('proxyBoundary')),
+        h('div', { style: { display: 'grid', gap: 6 } },
+          vals.proxyMode === 'env'
+            ? h('div', { style: { display: 'grid', gap: 4 } },
+                h('span', { style: subLabelStyle }, t('proxyUrlLabel')),
+                h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+                  h('input', {
+                    type: 'url',
+                    value: proxyValue,
+                    placeholder: 'http://127.0.0.1:7890',
+                    disabled: !settings.writable || pending.includes('proxyUrl'),
+                    style: inputStyle,
+                    onChange: event => store.setTextDraft?.('proxyUrl', event.target.value),
+                  }),
+                  h('button', {
+                    type: 'button', style: buttonStyle,
+                    disabled: !settings.writable || pending.includes('proxyUrl') || proxyValue.trim() === (vals.proxyUrl ?? ''),
+                    onClick: () => store.setField('proxyUrl', proxyValue.trim()),
+                  }, t('save')),
+                ),
+              )
+            : null,
+          h('p', { style: { ...textStyle, fontSize: 12 } }, t('proxyBoundary')),
+        ),
       ))
 
       children.push(checkRow(

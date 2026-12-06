@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import net from 'node:net'
 import tls from 'node:tls'
 import { createTargetH2Entry, H2TransportError, openH2Stream, openPage, touchLru, trackClose } from './http-pool.js'
@@ -20,15 +21,7 @@ function matchesNoProxy(noProxyRaw, targetHostname) {
   return false
 }
 
-export function inspectLoopbackProxy(env = process.env, targetUrl) {
-  if (!env || typeof env !== 'object') return { status: 'unset' }
-  if (targetUrl && matchesNoProxy(env.NO_PROXY ?? env.no_proxy ?? '', targetUrl.hostname)) {
-    return { status: 'unset' }
-  }
-  const protocol = targetUrl?.protocol === 'http:' ? 'http:' : 'https:'
-  const raw = protocol === 'http:'
-    ? (env.HTTP_PROXY ?? env.http_proxy ?? '')
-    : (env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? '')
+function parseLoopbackProxyValue(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return { status: 'unset' }
   let parsed
   try {
@@ -49,6 +42,124 @@ export function inspectLoopbackProxy(env = process.env, targetUrl) {
     host,
     connectHost: host === '[::1]' || host === '::1' ? '::1' : '127.0.0.1',
     port,
+  }
+}
+
+export function inspectLoopbackProxy(env = process.env, targetUrl, proxyUrl = '') {
+  if (targetUrl && env && typeof env === 'object' && matchesNoProxy(env.NO_PROXY ?? env.no_proxy ?? '', targetUrl.hostname)) {
+    return { status: 'unset' }
+  }
+  if (typeof proxyUrl === 'string' && proxyUrl.trim()) {
+    return parseLoopbackProxyValue(proxyUrl)
+  }
+  if (!env || typeof env !== 'object') return { status: 'unset' }
+  const protocol = targetUrl?.protocol === 'http:' ? 'http:' : 'https:'
+  const raw = protocol === 'http:'
+    ? (env.HTTP_PROXY ?? env.http_proxy ?? '')
+    : (env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? '')
+  return parseLoopbackProxyValue(raw)
+}
+
+function formatLoopbackHttpCandidate(rawHost, rawPort) {
+  if (typeof rawHost !== 'string' || !rawHost.trim()) return ''
+  const host = rawHost.trim()
+  const portNum = Number(rawPort)
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return ''
+  const hostPart = host === '::1' ? '[::1]' : host
+  const candidate = `http://${hostPart}:${portNum}`
+  return parseLoopbackProxyValue(candidate).status === 'ok' ? candidate : ''
+}
+
+export function parseScutilProxy(stdout, protocol = 'https:') {
+  if (typeof stdout !== 'string' || !stdout.trim()) return ''
+  const fields = new Map()
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$/.exec(line)
+    if (m) fields.set(m[1], m[2])
+  }
+  const tryScheme = prefix => {
+    if (fields.get(`${prefix}Enable`) !== '1') return ''
+    return formatLoopbackHttpCandidate(fields.get(`${prefix}Proxy`) ?? '', fields.get(`${prefix}Port`) ?? '')
+  }
+  if (protocol === 'http:') return tryScheme('HTTP')
+  return tryScheme('HTTPS') || tryScheme('HTTP')
+}
+
+export function parseWindowsRegProxy(stdout, protocol = 'https:') {
+  if (typeof stdout !== 'string' || !stdout.trim()) return ''
+  const enableMatch = /^\s*ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)\b/im.exec(stdout)
+  if (!enableMatch || Number.parseInt(enableMatch[1], 16) !== 1) return ''
+  const serverMatch = /^\s*ProxyServer\s+REG_SZ\s+(.+?)\s*$/im.exec(stdout)
+  if (!serverMatch) return ''
+  const raw = serverMatch[1].trim()
+  if (!raw) return ''
+  let selected = ''
+  if (raw.includes('=')) {
+    const map = new Map()
+    for (const part of raw.split(';')) {
+      const idx = part.indexOf('=')
+      if (idx <= 0) continue
+      const k = part.slice(0, idx).trim().toLowerCase()
+      const v = part.slice(idx + 1).trim()
+      if (k && v) map.set(k, v)
+    }
+    selected = protocol === 'http:' ? (map.get('http') ?? '') : (map.get('https') ?? map.get('http') ?? '')
+  } else {
+    selected = raw
+  }
+  if (!selected) return ''
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(selected) ? selected : `http://${selected}`
+  return parseLoopbackProxyValue(candidate).status === 'ok' ? candidate : ''
+}
+
+export function createSystemProxyDetector({ platform = process.platform, execFileFn, ttlMs = 30_000 } = {}) {
+  const exec = execFileFn ?? ((cmd, args, opts) => new Promise((resolve, reject) => {
+    execFile(cmd, args, opts, (err, stdout) => {
+      if (err) reject(err)
+      else resolve(stdout)
+    })
+  }))
+  let cached = null
+  let inflight = null
+  let gen = 0
+
+  async function probeNow() {
+    try {
+      if (platform === 'darwin') {
+        const out = await exec('/usr/sbin/scutil', ['--proxy'], { timeout: 800, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 })
+        return { httpsUrl: parseScutilProxy(out, 'https:'), httpUrl: parseScutilProxy(out, 'http:') }
+      }
+      if (platform === 'win32') {
+        const out = await exec('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { timeout: 800, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 })
+        return { httpsUrl: parseWindowsRegProxy(out, 'https:'), httpUrl: parseWindowsRegProxy(out, 'http:') }
+      }
+    } catch {}
+    return { httpsUrl: '', httpUrl: '' }
+  }
+
+  return {
+    async detect(protocol = 'https:') {
+      const now = Date.now()
+      if (cached && cached.expiresAt > now) {
+        return protocol === 'http:' ? cached.httpUrl : cached.httpsUrl
+      }
+      if (!inflight) {
+        const myGen = gen
+        inflight = probeNow().then(result => {
+          if (gen === myGen) cached = { ...result, expiresAt: Date.now() + ttlMs }
+          return result
+        }).finally(() => {
+          inflight = null
+        })
+      }
+      const res = await inflight
+      return protocol === 'http:' ? res.httpUrl : res.httpsUrl
+    },
+    invalidate() {
+      gen++
+      cached = null
+      inflight = null
+    },
   }
 }
 

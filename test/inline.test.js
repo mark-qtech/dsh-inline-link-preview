@@ -448,7 +448,7 @@ for (const reason of ['move caret', 'edit draft']) {
   })
 }
 
-test('batch paste caps concurrency at 6 public and 2 Feishu concurrent requests', async () => {
+test('batch paste caps concurrency at 8 public and 2 Feishu concurrent requests', async () => {
   let activePublic = 0, maxPublic = 0, activeFeishu = 0, maxFeishu = 0
   const { api, s } = actionsFor('', 0)
   api.readTitle = async lookup => {
@@ -467,7 +467,7 @@ test('batch paste caps concurrency at 6 public and 2 Feishu concurrent requests'
     ...Array.from({ length: 4 }, (_, i) => `https://team.feishu.cn/docx/ExampleDoc0000${i}`),
   ]
   assert.equal(await plugin.pasteLink(urls.join('\n'), api, signal()), true)
-  assert.equal(maxPublic, 6)
+  assert.equal(maxPublic, 8)
   assert.equal(maxFeishu, 2)
   assert.equal(s.chips.length, 14)
 })

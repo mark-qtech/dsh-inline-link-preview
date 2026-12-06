@@ -3,7 +3,13 @@ import dns from 'node:dns/promises'
 import net from 'node:net'
 import test from 'node:test'
 import tls from 'node:tls'
-import { inspectLoopbackProxy, readPublicHtml } from '../public-fetch.js'
+import {
+  createSystemProxyDetector,
+  inspectLoopbackProxy,
+  parseScutilProxy,
+  parseWindowsRegProxy,
+  readPublicHtml,
+} from '../public-fetch.js'
 
 // Ephemeral throwaway self-signed test cert (CN=example.org) used purely offline
 // to verify that TLS over HTTP CONNECT keeps strict certificate verification.
@@ -167,4 +173,77 @@ test('readPublicHtml uses loopback HTTP CONNECT tunnel only when proxyMode is en
     }),
     { message: 'public HTML unavailable' },
   )
+})
+
+test('inspectLoopbackProxy accepts explicit loopback proxyUrl override, respects NO_PROXY, and parses macOS/Windows system proxies fail-closed', async () => {
+  // Explicit proxyUrl overrides empty/other env while still respecting NO_PROXY and loopback bounds.
+  assert.deepEqual(
+    inspectLoopbackProxy({}, new URL('https://github.com/'), 'http://127.0.0.1:7890'),
+    { status: 'ok', host: '127.0.0.1', connectHost: '127.0.0.1', port: 7890 },
+  )
+  assert.deepEqual(
+    inspectLoopbackProxy({ NO_PROXY: 'github.com' }, new URL('https://github.com/'), 'http://127.0.0.1:7890'),
+    { status: 'unset' },
+  )
+  assert.deepEqual(
+    inspectLoopbackProxy({ HTTPS_PROXY: 'http://127.0.0.1:7890' }, new URL('https://github.com/'), 'http://192.168.1.9:7890'),
+    { status: 'rejected' },
+  )
+
+  // macOS scutil --proxy parser
+  const macClash = `
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 127.0.0.1
+}
+`
+  assert.equal(parseScutilProxy(macClash, 'https:'), 'http://127.0.0.1:7891')
+  assert.equal(parseScutilProxy(macClash, 'http:'), 'http://127.0.0.1:7890')
+  assert.equal(parseScutilProxy('<dictionary> {\n  HTTPSEnable : 0\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}', 'https:'), '')
+  assert.equal(parseScutilProxy('<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 10.0.0.2\n}', 'https:'), '')
+
+  // Windows Registry Internet Settings parser
+  const winSingle = `
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    127.0.0.1:7890
+`
+  assert.equal(parseWindowsRegProxy(winSingle, 'https:'), 'http://127.0.0.1:7890')
+
+  const winScheme = `
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    http=127.0.0.1:8888;https=127.0.0.1:7897
+`
+  assert.equal(parseWindowsRegProxy(winScheme, 'https:'), 'http://127.0.0.1:7897')
+  assert.equal(parseWindowsRegProxy(winScheme, 'http:'), 'http://127.0.0.1:8888')
+  assert.equal(parseWindowsRegProxy(winSingle.replace('0x1', '0x0'), 'https:'), '')
+  assert.equal(parseWindowsRegProxy(winSingle.replace('127.0.0.1', '192.168.1.2'), 'https:'), '')
+
+  // createSystemProxyDetector caches probes and supports invalidation.
+  let execCalls = 0
+  let currentPort = 7890
+  const detector = createSystemProxyDetector({
+    platform: 'darwin',
+    ttlMs: 30_000,
+    async execFileFn(cmd, args) {
+      execCalls++
+      assert.equal(cmd, '/usr/sbin/scutil')
+      assert.deepEqual(args, ['--proxy'])
+      return `<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : ${currentPort}\n  HTTPSProxy : 127.0.0.1\n}`
+    },
+  })
+  const [p1, p2] = await Promise.all([detector.detect('https:'), detector.detect('https:')])
+  assert.equal(p1, 'http://127.0.0.1:7890')
+  assert.equal(p2, 'http://127.0.0.1:7890')
+  assert.equal(execCalls, 1)
+  currentPort = 7895
+  assert.equal(await detector.detect('https:'), 'http://127.0.0.1:7890')
+  detector.invalidate()
+  assert.equal(await detector.detect('https:'), 'http://127.0.0.1:7895')
+  assert.equal(execCalls, 2)
 })

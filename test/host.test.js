@@ -1289,9 +1289,9 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.7.1, engines.dsh <0.2.4-0, and includes M3 modular runtime files and showcase assets', () => {
+test('package.json declares 0.7.2, engines.dsh <0.2.4-0, and includes M3 modular runtime files and showcase assets', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.7.1')
+  assert.equal(pkg.version, '0.7.2')
   assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
@@ -1514,6 +1514,68 @@ test('apply registers diagnostics, cache-clear, and lookup routes, enforces poli
   assert.equal(clearRes.statusCode, 200)
   assert.equal(clearRes.body.cleared, true)
 })
+
+test('createDiagnosticsHandler and createMetadataLookup support explicit proxyUrl and system proxy detection', async () => {
+  const seenProxyUrls = []
+  let configuredProxyUrl = 'http://127.0.0.1:7890'
+  let detectedCalls = 0
+  const lookup = createMetadataLookup({
+    proxyMode: () => 'env',
+    proxyUrl: () => configuredProxyUrl,
+    resolveSystemProxy: async proto => {
+      detectedCalls++
+      return proto === 'http:' ? 'http://127.0.0.1:8888' : 'http://127.0.0.1:7899'
+    },
+    async readHtml(url, opts) {
+      seenProxyUrls.push(opts.proxyUrl)
+      return { url, contentType: 'text/html', html: `<title>Proxied ${opts.proxyUrl}</title>` }
+    },
+  })
+
+  // Explicit proxyUrl takes precedence without calling resolveSystemProxy.
+  const r1 = await lookup(parseLink('https://example.org/p1'))
+  assert.equal(r1.title, 'Proxied http://127.0.0.1:7890')
+  assert.equal(detectedCalls, 0)
+
+  // Empty proxyUrl falls back to resolveSystemProxy when env proxy is unset.
+  const prevHttps = process.env.HTTPS_PROXY
+  const prevHttpsLower = process.env.https_proxy
+  const prevHttp = process.env.HTTP_PROXY
+  const prevHttpLower = process.env.http_proxy
+  delete process.env.HTTPS_PROXY
+  delete process.env.https_proxy
+  delete process.env.HTTP_PROXY
+  delete process.env.http_proxy
+  try {
+    configuredProxyUrl = ''
+    const r2 = await lookup(parseLink('https://example.org/p2'))
+    assert.equal(r2.title, 'Proxied http://127.0.0.1:7899')
+    assert.equal(detectedCalls, 1)
+
+    const diag = createDiagnosticsHandler(makeCtx(owner), {
+      metadataFor: lookup,
+      getProxyMode: () => 'env',
+      getProxyUrl: () => configuredProxyUrl,
+      resolveSystemProxy: async () => 'http://127.0.0.1:7899',
+      getEnv: () => ({}),
+      probeLarkCli: async () => ({ found: false, auth: 'missing' }),
+      probeGhCli: async () => ({ found: false, auth: 'missing' }),
+    })
+    const res = { headers: {}, setHeader() {}, end(s) { this.body = JSON.parse(s) } }
+    await diag({ url: '/feishu-link-preview/diagnostics', method: 'GET', headers: { 'x-dsh-inline-preview': '1' } }, res)
+    assert.equal(res.body.proxyStatus, 'active-loopback')
+
+    configuredProxyUrl = 'http://10.0.0.5:8080'
+    await diag({ url: '/feishu-link-preview/diagnostics', method: 'GET', headers: { 'x-dsh-inline-preview': '1' } }, res)
+    assert.equal(res.body.proxyStatus, 'rejected-non-loopback')
+  } finally {
+    if (prevHttps !== undefined) process.env.HTTPS_PROXY = prevHttps
+    if (prevHttpsLower !== undefined) process.env.https_proxy = prevHttpsLower
+    if (prevHttp !== undefined) process.env.HTTP_PROXY = prevHttp
+    if (prevHttpLower !== undefined) process.env.http_proxy = prevHttpLower
+  }
+})
+
 
 
 

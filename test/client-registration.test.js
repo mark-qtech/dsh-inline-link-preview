@@ -312,11 +312,11 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
       },
     },
   }
-  const MockHoverCard = props => ({ type: 'HoverCard', props })
   let plugin
   const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   const fetched = []
   let observeCallback = null
+  const sidebarOpened = []
   vm.runInNewContext(client, {
     window: { __ModuleLoader__: { load(mod) { plugin = mod.factory(id => {
       if (id === 'react') {
@@ -327,7 +327,6 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
           useSyncExternalStore: (_sub, snap) => snap(),
         }
       }
-      if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return { HoverCard: MockHoverCard }
       throw Error('unexpected require: ' + id)
     }) } } },
     URL,
@@ -348,6 +347,19 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
 
   // Test rule order=40 and code/markdown skipping.
   const env = makeContext({ initialHistory: false, uiConversation })
+  const baseGet = env.ctx.get.bind(env.ctx)
+  env.ctx.get = name => {
+    if (name === 'sidebarRightTabs') return { get: id => id === 'browser' ? { id: 'browser' } : undefined }
+    if (name === 'sidebarRight') return { openTab: (...args) => sidebarOpened.push(args) }
+    if (name === 'configForms') return {
+      ...baseGet('configForms'),
+      get(ns) {
+        if (ns === 'ui-chat') return { getSnapshot: () => ({ value: { linkOpening: 'sidebar' } }) }
+        return baseGet('configForms').get(ns)
+      },
+    }
+    return baseGet(name)
+  }
   let observedEl = null
   const customClient = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   const envEffects = []
@@ -375,9 +387,31 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
     raw: 'https://ok.example.com/1',
     interactive: false,
   })
-  assert.equal(renderedOff.type, MockHoverCard)
+  assert.equal(renderedOff.type, 'span')
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(fetched.length, 0)
+
+  // Interactive link binds useContextMenu url target and routes clicks through sidebarRight when linkOpening is sidebar.
+  const menuTargets = []
+  const renderedInteractive = nodeReg.component({
+    node: { id: 'feishu-link-preview', start: 0, end: 24, data: m1.data },
+    raw: 'https://ok.example.com/1',
+    interactive: true,
+    sessionId: 'sess-1',
+    useContextMenu: () => ({
+      getTriggerProps(targetFn) {
+        return {
+          tabIndex: 0,
+          onContextMenu() { menuTargets.push(targetFn()) },
+        }
+      },
+    }),
+  })
+  assert.equal(renderedInteractive.type, 'a')
+  renderedInteractive.props.onContextMenu()
+  assert.deepEqual(JSON.parse(JSON.stringify(menuTargets)), [{ kind: 'url', value: { sessionId: 'sess-1', url: 'https://ok.example.com/1' } }])
+  renderedInteractive.props.onClick({ button: 0, detail: 1, currentTarget: {}, preventDefault() {} })
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarOpened)), [['browser', { params: { url: 'https://ok.example.com/1' } }]])
 
   // Turn historyMessagePreview on via bundle settings -> uncached node entering viewport fetches title cleanly.
   const bundle = env.registrations.find(item => item.descriptor.name === 'plugins.bundle.config')
@@ -399,7 +433,6 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
           useSyncExternalStore: (_sub, snap) => snap(),
         }
       }
-      if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return { HoverCard: MockHoverCard }
       throw Error('unexpected')
     }) } } },
     URL,
@@ -437,7 +470,8 @@ test('registers conversation UserText rule (order 40) & node slot sharing titleS
     raw: 'https://ok.example.com/1',
     interactive: true,
   })
-  assert.ok(renderedAfter.props.anchor.children.includes('Viewport Fetched Title'))
+  assert.equal(renderedAfter.type, 'a')
+  assert.ok(renderedAfter.children.includes('Viewport Fetched Title'))
 
   for (const dispose of [...env.effects, ...ioEnv.effects, ...envEffects].reverse()) dispose()
 })
@@ -572,7 +606,7 @@ test('Milestone 3 registers M3 locales, activates @ recent links (order 50), pro
   const dnsDict = dictionaries.get('linkPreviewDnsConfig')
   const pasteDict = dictionaries.get('feishuLinkPreview')
   const requiredDnsKeys = [
-    'proxyLabel', 'proxyHelp', 'proxyBoundary', 'githubCliLabel', 'githubCliHelp',
+    'proxyLabel', 'proxyHelp', 'proxyUrlLabel', 'proxyBoundary', 'githubCliLabel', 'githubCliHelp',
     'diagTitle', 'diagCheckBtn', 'diagChecking', 'diagMissing', 'diagAuthOk', 'diagAuthFail',
     'diagProxyLabel', 'diagCacheLabel', 'diagError', 'proxyStatus_off', 'proxyStatus_active-loopback',
     'proxyStatus_unset', 'proxyStatus_rejected-non-loopback', 'cacheClearBtn', 'cacheClearing',

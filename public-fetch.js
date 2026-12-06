@@ -3,7 +3,13 @@ import { MIMEType } from 'node:util'
 import { header, htmlPrefix, jsonBody } from './net/charset.js'
 import { connectAutoHttps, connectWithProvider, dnsCacheStates, resolveSystem } from './net/doh.js'
 import { openWithFallback } from './net/http-pool.js'
-import { connectViaLoopbackProxy, inspectLoopbackProxy } from './net/proxy.js'
+import {
+  connectViaLoopbackProxy,
+  createSystemProxyDetector,
+  inspectLoopbackProxy,
+  parseScutilProxy,
+  parseWindowsRegProxy,
+} from './net/proxy.js'
 import {
   MAX_REDIRECTS,
   MAX_WIRE,
@@ -18,7 +24,7 @@ import {
 } from './net/ssrf.js'
 
 export { createDnsCache } from './net/doh.js'
-export { inspectLoopbackProxy } from './net/proxy.js'
+export { createSystemProxyDetector, inspectLoopbackProxy, parseScutilProxy, parseWindowsRegProxy }
 export { createPublicBudget, isPublicPageUrl }
 
 function normalizeFallbackMode(value) {
@@ -27,13 +33,13 @@ function normalizeFallbackMode(value) {
   return false
 }
 
-async function readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publicDnsFallback, proxyMode, env, mode, budget, track, cacheState, stopAfterHead = false) {
+async function readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publicDnsFallback, proxyMode, proxyUrl, env, mode, budget, track, cacheState, stopAfterHead = false) {
   const fallbackMode = normalizeFallbackMode(publicDnsFallback)
   const accept = mode === 'json' ? 'application/json' : 'text/html, application/xhtml+xml'
   for (let hop = 0; ; hop++) {
     signal.throwIfAborted()
     if (budget.left <= 0) throw unavailable()
-    const proxy = proxyMode === 'env' ? inspectLoopbackProxy(env, url) : { status: 'unset' }
+    const proxy = proxyMode === 'env' ? inspectLoopbackProxy(env, url, proxyUrl) : { status: 'unset' }
     if (proxy.status === 'rejected') throw unavailable()
 
     let res
@@ -101,6 +107,7 @@ async function readPublic(input, options, mode) {
       allowRedirectUrl,
       publicDnsFallback = false,
       proxyMode = 'off',
+      proxyUrl = '',
       env = process.env,
       signal: requestedSignal,
       budget: token,
@@ -121,7 +128,7 @@ async function readPublic(input, options, mode) {
       abortListener = () => reject(unavailable())
       signal.addEventListener('abort', abortListener, { once: true })
     })
-    work = readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publicDnsFallback, proxyMode, env, mode, budget, track, cacheState, stopAfterHead)
+    work = readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publicDnsFallback, proxyMode, proxyUrl, env, mode, budget, track, cacheState, stopAfterHead)
     return await Promise.race([work, deadline, aborted])
   } catch {
     throw unavailable()

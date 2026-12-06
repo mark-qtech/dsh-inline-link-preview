@@ -53,36 +53,54 @@ test('detectPlatform and compactUrlLabel identify major platforms cleanly', () =
   assert.ok(compactUrlLabel('https://example.org/' + 'a'.repeat(80)).endsWith('…'))
 })
 
-test('LinkUserTextNode renders HoverCard when available, degrades without primitives, and respects click/copy rules', () => {
+test('LinkUserTextNode renders native interactive anchor with dotted hover underline, URL context menu, and non-interactive span', () => {
   const opened = []
+  const openedExt = []
+  const capturedMenus = []
   const prevWindow = globalThis.window
   globalThis.window = { open: (...args) => opened.push(args) }
   try {
     const titleStore = createTitleStore()
     titleStore.set('https://example.com/a', 'Example Article', 'web')
 
-    const makeMockReact = () => ({
+    let hoverState = false
+    const makeStatefulReact = () => ({
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
       useRef: init => ({ current: init }),
+      useState: init => {
+        if (typeof init === 'boolean' && hoverState === undefined) hoverState = init
+        return [hoverState, next => { hoverState = next }]
+      },
       useSyncExternalStore: (_sub, snap) => snap(),
       useEffect: fn => fn(),
     })
 
-    // Case 1: with DSH HoverCard primitive available
-    const MockHoverCard = props => ({ type: 'HoverCard', props })
-    const userTextWithCard = createLinkUserText(name => {
-      if (name === 'react') return makeMockReact()
-      if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return { HoverCard: MockHoverCard }
+    const mockUseContextMenu = () => ({
+      getTriggerProps(targetFn) {
+        return {
+          tabIndex: 0,
+          onContextMenu(ev) {
+            ev.preventDefault?.()
+            ev.stopPropagation?.()
+            capturedMenus.push(typeof targetFn === 'function' ? targetFn() : targetFn)
+          },
+          onKeyDown() {},
+        }
+      },
+    })
+
+    const userText = createLinkUserText(name => {
+      if (name === 'react') return makeStatefulReact()
       throw Error('missing ' + name)
     }, parseLink)
 
-    const NodeWithCard = userTextWithCard.createLinkUserTextNode({
+    const NodeWithExternalHandler = userText.createLinkUserTextNode({
       titleStore,
       getHistoryPreviewEnabled: () => false,
-      getLabels: () => ({ copyUrl: 'Copy URL', copied: 'Copied', openLink: 'Open link' }),
+      openExternalUrl: url => openedExt.push(url),
     })
 
-    const el = NodeWithCard({
+    const renderInteractive = () => NodeWithExternalHandler({
       node: {
         id: 'feishu-link-preview',
         start: 0,
@@ -91,30 +109,51 @@ test('LinkUserTextNode renders HoverCard when available, degrades without primit
       },
       raw: 'https://example.com/a#sec',
       interactive: true,
+      sessionId: 's1',
+      useContextMenu: mockUseContextMenu,
     })
 
-    assert.equal(el.type, MockHoverCard)
-    assert.equal(el.props.inline, true)
-    assert.equal(el.props.fitContent, true)
-    assert.equal(el.props.grouped, true)
-    assert.equal(el.props.openDelayMs, 300)
-    assert.equal(el.props.copyText, 'https://example.com/a#sec')
-    assert.equal(el.props.copyLabel, 'Copy URL')
-    assert.equal(el.props.copiedLabel, 'Copied')
+    const el = renderInteractive()
+    assert.equal(el.type, 'a')
+    assert.equal(el.props.href, 'https://example.com/a#sec')
+    assert.equal(el.props.target, '_blank')
+    assert.equal(el.props.rel, 'noopener noreferrer')
+    assert.match(el.props.title, /Example Article/)
+    assert.match(el.props.title, /https:\/\/example\.com\/a#sec/)
+    assert.equal(el.props.tabIndex, 0)
+    assert.equal(el.props.style.textDecoration, 'none')
+    assert.ok(collectNodes(el).some(n => n.type === 'svg' && n.props['data-platform-icon'] === 'web'))
+    assert.ok(el.children.includes('Example Article'))
 
-    const button = el.props.anchor
-    assert.equal(button.type, 'button')
-    assert.ok(collectNodes(button).some(n => n.type === 'svg' && n.props['data-platform-icon'] === 'web'))
-    assert.ok(button.children.includes('Example Article'))
-    // Double-click or non-collapsed text selection must not navigate.
-    button.props.onClick({ detail: 2, currentTarget: {} })
-    button.props.onClick({ detail: 1, currentTarget: { ownerDocument: { getSelection: () => ({ isCollapsed: false }) } } })
+    // Hover & focus toggle dotted underline cleanly.
+    el.props.onPointerEnter({})
+    assert.equal(renderInteractive().props.style.textDecoration, 'underline dotted currentColor')
+    renderInteractive().props.onPointerLeave({})
+    assert.equal(renderInteractive().props.style.textDecoration, 'none')
+    renderInteractive().props.onFocus({})
+    assert.equal(renderInteractive().props.style.textDecoration, 'underline dotted currentColor')
+    renderInteractive().props.onBlur({})
+    assert.equal(renderInteractive().props.style.textDecoration, 'none')
+
+    // Context menu resolves DSH native 'url' target for the current session.
+    el.props.onContextMenu({ currentTarget: { focus() {} } })
+    assert.deepEqual(capturedMenus, [{ kind: 'url', value: { sessionId: 's1', url: 'https://example.com/a#sec' } }])
+
+    // Non-primary button, modifier clicks, double-click, or non-collapsed selection must not hijack click.
+    let prevented = 0
+    el.props.onClick({ button: 1, detail: 1, currentTarget: {}, preventDefault() { prevented++ } })
+    el.props.onClick({ button: 0, metaKey: true, detail: 1, currentTarget: {}, preventDefault() { prevented++ } })
+    el.props.onClick({ button: 0, ctrlKey: true, detail: 1, currentTarget: {}, preventDefault() { prevented++ } })
+    el.props.onClick({ button: 0, detail: 2, currentTarget: {}, preventDefault() { prevented++ } })
+    el.props.onClick({ button: 0, detail: 1, currentTarget: { ownerDocument: { getSelection: () => ({ isCollapsed: false }) } }, preventDefault() { prevented++ } })
+    assert.equal(openedExt.length, 0)
     assert.equal(opened.length, 0)
-    button.props.onClick({ detail: 1, currentTarget: { ownerDocument: { getSelection: () => ({ isCollapsed: true }) } } })
-    assert.deepEqual(opened, [['https://example.com/a#sec', '_blank', 'noopener,noreferrer']])
 
-    // Uncached link renders compact URL fallback with 0 fetches when historyPreview is disabled.
-    const uncachedEl = NodeWithCard({
+    el.props.onClick({ button: 0, detail: 1, currentTarget: { ownerDocument: { getSelection: () => ({ isCollapsed: true }) } }, preventDefault() { prevented++ } })
+    assert.deepEqual(openedExt, ['https://example.com/a#sec'])
+
+    // Uncached link with interactive: false renders non-interactive span.
+    const uncachedEl = NodeWithExternalHandler({
       node: {
         id: 'feishu-link-preview',
         start: 0,
@@ -124,16 +163,22 @@ test('LinkUserTextNode renders HoverCard when available, degrades without primit
       raw: 'https://github.com/octocat/repo',
       interactive: false,
     })
-    assert.equal(uncachedEl.props.anchor.type, 'span')
-    assert.ok(uncachedEl.props.anchor.children.includes('github.com/octocat/repo'))
+    assert.equal(uncachedEl.type, 'span')
+    assert.ok(uncachedEl.children.includes('github.com/octocat/repo'))
 
-    // Case 2: without HoverCard primitives -> plain native-title span/button fallback
-    const userTextNoCard = createLinkUserText(name => {
-      if (name === 'react') return makeMockReact()
+    // Without useState/useContextMenu or openExternalUrl -> interactive falls back to window.open.
+    const minimalReact = {
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
+      useRef: init => ({ current: init }),
+      useSyncExternalStore: (_sub, snap) => snap(),
+      useEffect: fn => fn(),
+    }
+    const userTextMinimal = createLinkUserText(name => {
+      if (name === 'react') return minimalReact
       throw Error('not available')
     }, parseLink)
-    const NodeFallback = userTextNoCard.createLinkUserTextNode({ titleStore, getHistoryPreviewEnabled: () => false })
-    const plain = NodeFallback({
+    const NodeMinimal = userTextMinimal.createLinkUserTextNode({ titleStore, getHistoryPreviewEnabled: () => false })
+    const anchorFallback = NodeMinimal({
       node: {
         id: 'feishu-link-preview',
         start: 0,
@@ -141,11 +186,11 @@ test('LinkUserTextNode renders HoverCard when available, degrades without primit
         data: { ref: 'https://example.com/a', lookup: 'https://example.com/a', kind: 'web', platform: 'web' },
       },
       raw: 'https://example.com/a',
-      interactive: false,
+      interactive: true,
     })
-    assert.equal(plain.type, 'span')
-    assert.match(plain.props.title, /Example Article/)
-    assert.match(plain.props.title, /https:\/\/example\.com\/a/)
+    assert.equal(anchorFallback.type, 'a')
+    anchorFallback.props.onClick({ button: 0, detail: 1, currentTarget: {}, preventDefault() {} })
+    assert.deepEqual(opened, [['https://example.com/a', '_blank', 'noopener,noreferrer']])
   } finally {
     globalThis.window = prevWindow
   }

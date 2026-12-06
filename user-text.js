@@ -157,14 +157,6 @@ export function createLazyPreviewQueue({ readTitle, titleStore, parseLink, concu
 export function createLinkUserText(require, parseLink) {
   const React = require('react')
   const h = React.createElement
-  let cachedHoverCard
-
-  function getHoverCard() {
-    if (cachedHoverCard !== undefined) return cachedHoverCard
-    const mod = tryRequire(require, '@deepseek-ai/dsh-client-ui-primitives/client', '@deepseek-ai/dsh-client-ui-primitives')
-    cachedHoverCard = mod && typeof mod.HoverCard === 'function' ? mod.HoverCard : null
-    return cachedHoverCard
-  }
 
   const PLATFORM_GLYPHS = {
     feishu: { color: '#1456f0', paths: [['rect', { x: 2, y: 2, width: 12, height: 12, rx: 3, fill: 'currentColor', opacity: 0.14 }], ['path', { d: 'M4.5 5.2L9.6 3.6l1.9 3.1-3.8 1.5zM4.5 8.8l5-1.9 2 3-5.2 2.5z', fill: 'currentColor' }]] },
@@ -286,13 +278,16 @@ export function createLinkUserText(require, parseLink) {
     }
   }
 
-  function createLinkUserTextNode({ titleStore, lazyQueue, observer, getHistoryPreviewEnabled, getLabels, configStore }) {
-    return function LinkUserTextNode({ node, raw, interactive = false }) {
+  function createLinkUserTextNode({ titleStore, lazyQueue, observer, getHistoryPreviewEnabled, getLabels, configStore, openExternalUrl }) {
+    void getLabels
+    return function LinkUserTextNode({ node, raw, interactive = false, sessionId, useContextMenu }) {
       const data = node?.data ?? {}
       const ref = typeof data.ref === 'string' && data.ref ? data.ref : (typeof raw === 'string' ? raw : '')
       const lookupUrl = typeof data.lookup === 'string' && data.lookup ? data.lookup : ref
       const platform = typeof data.platform === 'string' ? data.platform : detectPlatform(data.kind, ref)
       const anchorRef = typeof React.useRef === 'function' ? React.useRef(null) : null
+      const hasState = typeof React.useState === 'function'
+      const [active, setActive] = hasState ? React.useState(false) : [false, null]
 
       const title = typeof React.useSyncExternalStore === 'function' && titleStore
         ? React.useSyncExternalStore(titleStore.subscribe, () => titleStore.get(lookupUrl), () => titleStore.get(lookupUrl))
@@ -315,27 +310,21 @@ export function createLinkUserText(require, parseLink) {
       }
 
       const displayLabel = title || compactUrlLabel(ref)
-      const labels = typeof getLabels === 'function' ? getLabels() : { copyUrl: 'Copy URL', copied: 'Copied', openHint: 'Open link' }
       const nativeTitle = title ? `${title}\n${ref}` : ref
-      const HoverCard = getHoverCard()
+      const parsedLink = parseLink(ref)
+      const safeRef = parsedLink ? parsedLink.ref : ''
 
       const chipStyle = {
         display: 'inline',
         maxWidth: '100%',
         margin: '0 2px',
-        color: 'var(--dsw-alias-state-business-primary)',
+        color: 'var(--dsw-alias-link, var(--dsw-alias-state-business-primary))',
         fontWeight: 500,
         whiteSpace: 'inherit',
         overflowWrap: 'anywhere',
         textAlign: 'inherit',
-      }
-      const buttonStyle = {
-        ...chipStyle,
-        background: 'none',
-        border: 'none',
-        padding: 0,
-        font: 'inherit',
-        cursor: 'pointer',
+        textDecoration: interactive && active ? 'underline dotted currentColor' : 'none',
+        textUnderlineOffset: '3px',
       }
 
       const children = [
@@ -343,55 +332,74 @@ export function createLinkUserText(require, parseLink) {
         displayLabel,
       ]
 
-      const anchor = interactive
-        ? h('button', {
-            ref: anchorRef,
-            type: 'button',
-            'data-ref-chip': 'link-preview',
-            'data-platform': platform,
-            title: HoverCard ? undefined : nativeTitle,
-            style: buttonStyle,
-            onClick: event => {
-              if (event.detail > 1 || (event.detail !== 0 && event.currentTarget?.ownerDocument?.getSelection?.()?.isCollapsed === false)) return
-              const link = parseLink(ref)
-              if (link) window.open(link.ref, '_blank', 'noopener,noreferrer')
-            },
-          }, ...children)
-        : h('span', {
-            ref: anchorRef,
-            'data-ref-chip': 'link-preview',
-            'data-platform': platform,
-            title: HoverCard ? undefined : nativeTitle,
-            style: chipStyle,
-          }, ...children)
+      if (interactive && safeRef) {
+        let triggerProps = {}
+        if (sessionId && typeof useContextMenu === 'function') {
+          try {
+            const bindings = useContextMenu()
+            if (bindings && typeof bindings.getTriggerProps === 'function') {
+              triggerProps = bindings.getTriggerProps(() => ({
+                kind: 'url',
+                value: { sessionId, url: safeRef },
+              })) ?? {}
+            }
+          } catch {}
+        }
+        const {
+          onPointerEnter: triggerPointerEnter,
+          onPointerLeave: triggerPointerLeave,
+          onFocus: triggerFocus,
+          onBlur: triggerBlur,
+          ...restTriggerProps
+        } = triggerProps
 
-      if (!HoverCard) return anchor
+        return h('a', {
+          ref: anchorRef,
+          href: safeRef,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          'data-ref-chip': 'link-preview',
+          'data-platform': platform,
+          title: nativeTitle,
+          style: { ...chipStyle, cursor: 'pointer' },
+          ...restTriggerProps,
+          onPointerEnter: event => {
+            triggerPointerEnter?.(event)
+            setActive?.(true)
+          },
+          onPointerLeave: event => {
+            triggerPointerLeave?.(event)
+            setActive?.(false)
+          },
+          onFocus: event => {
+            triggerFocus?.(event)
+            setActive?.(true)
+          },
+          onBlur: event => {
+            triggerBlur?.(event)
+            setActive?.(false)
+          },
+          onClick: event => {
+            if (event.button !== undefined && event.button !== 0) return
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            if (event.detail > 1 || (event.detail !== 0 && event.currentTarget?.ownerDocument?.getSelection?.()?.isCollapsed === false)) {
+              event.preventDefault?.()
+              return
+            }
+            event.preventDefault?.()
+            if (typeof openExternalUrl === 'function') openExternalUrl(safeRef)
+            else window.open(safeRef, '_blank', 'noopener,noreferrer')
+          },
+        }, ...children)
+      }
 
-      const cardContent = h('div', {
-        style: { display: 'grid', gap: 4, maxWidth: 280, padding: '2px 0' },
-      },
-        title
-          ? h('div', { style: { fontWeight: 600, fontSize: 13, lineHeight: 1.35, color: 'var(--dsw-alias-label-primary)', wordBreak: 'break-word' } }, title)
-          : null,
-        h('div', {
-          style: { fontSize: 12, lineHeight: 1.35, color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
-        }, ref),
-        h('div', {
-          style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' },
-        }, labels.copyUrl),
-      )
-
-      return h(HoverCard, {
-        anchor,
-        content: cardContent,
-        inline: true,
-        fitContent: true,
-        grouped: true,
-        openDelayMs: 300,
-        copyText: ref,
-        copyLabel: labels.copyUrl,
-        copiedLabel: labels.copied,
-      })
+      return h('span', {
+        ref: anchorRef,
+        'data-ref-chip': 'link-preview',
+        'data-platform': platform,
+        title: nativeTitle,
+        style: chipStyle,
+      }, ...children)
     }
   }
 

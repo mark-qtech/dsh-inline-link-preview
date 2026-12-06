@@ -1375,7 +1375,7 @@ test('stopAfterHead cuts off large streaming HTML once 32 KiB+ and </head> arriv
   assert.match(full.html, /Body Heading/)
 })
 
-test('per-IP 2.8s timeout recovers from a blackholed first IP without aborting body streaming after headers arrive', async t => {
+test('per-IP 2.0s timeout recovers from a blackholed first IP without aborting body streaming after headers arrive', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const blackholeIp = ipv4, healthyIp = '93.184.216.35'
   const hangGate = Promise.withResolvers()
@@ -1393,7 +1393,7 @@ test('per-IP 2.8s timeout recovers from a blackholed first IP without aborting b
   await new Promise(setImmediate)
   assert.equal(calls.http.length, 1)
   assert.equal(calls.http[0].options.hostname, blackholeIp)
-  t.mock.timers.tick(2800)
+  t.mock.timers.tick(2000)
   await new Promise(setImmediate)
   assert.equal(calls.http[0].req.destroyed, true)
   const res1 = await op1
@@ -1408,9 +1408,9 @@ test('per-IP 2.8s timeout recovers from a blackholed first IP without aborting b
   t.mock.timers.tick(3500)
   await new Promise(setImmediate)
   assert.equal(calls.http[2].req.destroyed, undefined)
-  slowBody.end('Streamed Past 2.8s</title></head></html>')
+  slowBody.end('Streamed Past 2.0s</title></head></html>')
   const res2 = await op2
-  assert.match(res2.html, /Streamed Past 2\.8s/)
+  assert.match(res2.html, /Streamed Past 2\.0s/)
 })
 
 test('htmlPrefix expands meta charset sniff to 4096 bytes for legacy GBK/GB2312 pages and readPublicJson accepts charset=utf8', async t => {

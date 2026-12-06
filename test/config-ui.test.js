@@ -1016,6 +1016,7 @@ test('Milestone 3 settings store handles setField, drafts, diagnostics, clearSer
     value: {
       cloudflareDnsFallback: true,
       proxyMode: 'off',
+      proxyUrl: '',
       historyMessagePreview: false,
       githubCliPrivate: false,
       larkCliPath: '',
@@ -1070,6 +1071,12 @@ test('Milestone 3 settings store handles setField, drafts, diagnostics, clearSer
   assert.equal(await store.setField('proxyMode', 'env'), true)
   assert.equal(store.getSettings().values.proxyMode, 'env')
 
+  store.setTextDraft('proxyUrl', 'http://127.0.0.1:7890')
+  assert.equal(store.getSettings().drafts.proxyUrl, 'http://127.0.0.1:7890')
+  assert.equal(await store.setField('proxyUrl', 'http://127.0.0.1:7890'), true)
+  assert.equal(store.getSettings().values.proxyUrl, 'http://127.0.0.1:7890')
+  assert.equal(store.getSettings().drafts.proxyUrl, null)
+
   store.setTextDraft('larkCliPath', '/custom/lark-cli')
   assert.equal(store.getSettings().drafts.larkCliPath, '/custom/lark-cli')
   assert.equal(await store.setField('larkCliPath', '/custom/lark-cli'), true)
@@ -1091,7 +1098,7 @@ test('Milestone 3 settings store handles setField, drafts, diagnostics, clearSer
   assert.equal(store.getSettings().testResult.data.title, 'Debug Looked Up Title')
   assert.ok(fetched.some(req => req.url.endsWith('&debug=1')))
 
-  // Verify ConfigSlot/ConfigPage renders 4 main toggles, diag card, and <details> advanced section.
+  // Verify ConfigSlot/ConfigPage renders 4 main toggles, custom proxyUrl input when enabled, diag card, and <details> advanced section.
   let seq = 0
   const fakeReact = {
     createElement(type, props, ...children) { return { type, props: props || {}, children: children.flat(Infinity) } },
@@ -1106,6 +1113,7 @@ test('Milestone 3 settings store handles setField, drafts, diagnostics, clearSer
   walk(root)
   const checkboxes = nodes.filter(n => n.type === 'input' && n.props.type === 'checkbox')
   assert.equal(checkboxes.length, 6) // 4 main + 2 advanced
+  assert.ok(nodes.some(n => n.type === 'input' && n.props.placeholder === 'http://127.0.0.1:7890' && n.props.value === 'http://127.0.0.1:7890'))
   assert.ok(nodes.some(n => n.children.includes('diagTitle')))
   assert.ok(nodes.some(n => n.type === 'details' && n.children.some(c => c?.type === 'summary' && c.children?.includes('advancedSummary'))))
   store.dispose()
