@@ -394,14 +394,16 @@ test('hidden meta charset ambiguity fails closed unless HTTP supplies the charse
   assert.equal((await readPublicHtml(page)).html, `${explicitStart}${charset.text}</title></html>`)
 })
 
-test('hidden charset ambiguity is constrained to the first 1,024 bytes, including partial tags', async t => {
+test('hidden charset ambiguity is constrained to the extended 4,096-byte cap and stops at 1,024 when declared early', async t => {
   const start = '<html><script>', hidden = '<meta charset=windows-1251>', suffix = '</script><title>Café</title>'
   const at = offset => start + 'x'.repeat(offset - start.length) + hidden + suffix
-  const outside = at(1024), partialName = at(1024 - '<meta '.length), partialValue = at(1024 - '<meta charset=windows-1251'.length)
-  const quoted = start + 'x'.repeat(1024 - start.length - '<meta charset="windows-1251'.length) + '<meta charset="windows-1251' + suffix
-  network(t, [outside, partialName, partialValue, quoted].map(body => ({ headers: { 'content-type': 'text/html' }, body })))
+  const outside = at(4096), partialName = at(4096 - '<meta '.length), partialValue = at(4096 - '<meta charset=windows-1251'.length)
+  const quoted = start + 'x'.repeat(4096 - start.length - '<meta charset="windows-1251'.length) + '<meta charset="windows-1251' + suffix
+  const earlyDeclared = '<html><meta charset=utf-8><script>' + 'x'.repeat(1024) + hidden + suffix
+  network(t, [outside, partialName, earlyDeclared, partialValue, quoted].map(body => ({ headers: { 'content-type': 'text/html' }, body })))
   assert.equal((await readPublicHtml(page)).html, outside)
   assert.equal((await readPublicHtml(page)).html, partialName)
+  assert.equal((await readPublicHtml(page)).html, earlyDeclared)
   await rejected(readPublicHtml(page))
   await rejected(readPublicHtml(page))
 })
@@ -412,7 +414,7 @@ test('script comments crossing a close fail closed only when they cover a follow
   const ended = '<html><script><!--</script>--><meta charset=utf-8><title>Café</title>'
   const normal = '<html><script>let n=1</script><meta charset=utf-8><title>Café</title>'
   const prefix = '<html><script><!--</script>'
-  const beyond = prefix + 'x'.repeat(1024 - prefix.length) + '<meta charset=windows-1251><title>Café</title>'
+  const beyond = prefix + 'x'.repeat(4096 - prefix.length) + '<meta charset=windows-1251><title>Café</title>'
   const charset = legacyCharsets[0]
   const legacy = htmlBytes('<html><script><!--</script><meta charset=x-sjis><title>', charset.bytes)
   const replies = [
@@ -489,7 +491,7 @@ test('incomplete script endings cannot supply a charset or scan past the sniff l
   const unclosedLegacy = htmlBytes('<html><script><!--<script></script><meta charset=windows-1251><title>', charset.bytes)
   const incompleteLegacy = htmlBytes('<html><script>text</script data="<meta charset=windows-1251><title>', charset.bytes)
   const partial = '<html><script><!--<script></script><meta charset=windows-1251>'
-  const beyondLimit = htmlBytes(partial + 'x'.repeat(1024 - partial.length) + '--></script><meta charset=x-sjis><title>', charset.bytes)
+  const beyondLimit = htmlBytes(partial + 'x'.repeat(4096 - partial.length) + '--></script><meta charset=x-sjis><title>', charset.bytes)
   network(t, [unclosed, incompleteTag, unclosedLegacy, incompleteLegacy, beyondLimit]
     .map(body => ({ headers: { 'content-type': 'text/html' }, body })))
   assert.equal((await readPublicHtml(page)).html, unclosed)
@@ -1372,3 +1374,64 @@ test('stopAfterHead cuts off large streaming HTML once 32 KiB+ and </head> arriv
   const full = await readPublicHtml('https://fast.example.org/wechat', { stopAfterHead: false })
   assert.match(full.html, /Body Heading/)
 })
+
+test('per-IP 2.8s timeout recovers from a blackholed first IP without aborting body streaming after headers arrive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const blackholeIp = ipv4, healthyIp = '93.184.216.35'
+  const hangGate = Promise.withResolvers()
+  const slowBody = new PassThrough()
+  let phase = 0
+  const calls = network(t, options => {
+    if (phase === 0) {
+      if (options.hostname === blackholeIp) return { responseGate: hangGate }
+      return { body: '<html><title>Second IP Wins</title></html>' }
+    }
+    return { body: slowBody, headers: htmlHeaders }
+  }, (_host, family) => family === 4 ? [blackholeIp, healthyIp] : [])
+
+  const op1 = readPublicHtml(page)
+  await new Promise(setImmediate)
+  assert.equal(calls.http.length, 1)
+  assert.equal(calls.http[0].options.hostname, blackholeIp)
+  t.mock.timers.tick(2800)
+  await new Promise(setImmediate)
+  assert.equal(calls.http[0].req.destroyed, true)
+  const res1 = await op1
+  assert.match(res1.html, /Second IP Wins/)
+  assert.deepEqual(calls.http.map(c => c.options.hostname), [blackholeIp, healthyIp])
+  hangGate.resolve()
+
+  phase = 1
+  const op2 = readPublicHtml(page)
+  await new Promise(setImmediate)
+  slowBody.write('<html><head><title>')
+  t.mock.timers.tick(3500)
+  await new Promise(setImmediate)
+  assert.equal(calls.http[2].req.destroyed, undefined)
+  slowBody.end('Streamed Past 2.8s</title></head></html>')
+  const res2 = await op2
+  assert.match(res2.html, /Streamed Past 2\.8s/)
+})
+
+test('htmlPrefix expands meta charset sniff to 4096 bytes for legacy GBK/GB2312 pages and readPublicJson accepts charset=utf8', async t => {
+  const padding = `<meta name="description" content="${'a'.repeat(1600)}">`
+  const gbkPrefix = Buffer.from(`<html><head>${padding}<meta charset="gbk"><title>`)
+  const gb2312Prefix = Buffer.from(`<html><head>${padding}<meta http-equiv="Content-Type" content="text/html; charset=gb2312"><title>`)
+  const gbkTitle = Buffer.from([0xb2, 0xe2, 0xca, 0xd4]) // "测试" in GBK
+  const tooLatePrefix = Buffer.from(`<html><head><meta name="description" content="${'a'.repeat(4100)}"><meta charset="gbk"><title>`)
+
+  network(t, [
+    { headers: { 'content-type': 'text/html' }, body: Buffer.concat([gbkPrefix, gbkTitle, Buffer.from('</title></head></html>')]) },
+    { headers: { 'content-type': 'text/html' }, body: Buffer.concat([gb2312Prefix, gbkTitle, Buffer.from('</title></head></html>')]) },
+    { headers: { 'content-type': 'text/html' }, body: Buffer.concat([tooLatePrefix, gbkTitle, Buffer.from('</title></head></html>')]) },
+    { headers: { 'content-type': 'application/json; charset=utf8' }, body: '{"ok":true,"n":1}' },
+    { headers: { 'content-type': 'application/json; charset=UTF8' }, body: '{"ok":true,"n":2}' },
+  ])
+
+  assert.match((await readPublicHtml(page)).html, /测试/)
+  assert.match((await readPublicHtml(page)).html, /测试/)
+  await rejected(readPublicHtml(page))
+  assert.deepEqual(await readPublicJson(page), { ok: true, n: 1 })
+  assert.deepEqual(await readPublicJson(page), { ok: true, n: 2 })
+})
+

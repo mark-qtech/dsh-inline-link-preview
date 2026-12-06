@@ -13,10 +13,12 @@ export function composer(require, parseLink, createDnsConfigUi) {
   const FEISHU_CACHE_TTL_MS = 60 * 1000
   const MAX_PASTE_TEXT = 65_536
   const MAX_BATCH_LINKS = 30
+  const MAX_BATCH_OCCURRENCES = 120
+  const BUSY_RETRY_DELAYS_MS = [200, 500]
   const PUBLIC_BATCH_CONCURRENCY = 6
   const FEISHU_BATCH_CONCURRENCY = 2
   const URL_TOKEN_RE = /https?:\/\/[^\s\\<>\u0000-\u001f\u007f\ufffc"'`]+/giu
-  const CJK_STOP_RE = /[，。！？；：、“”‘’（）【】《》「」『』]/u
+  const CJK_STOP_RE = /[，。！？；：、“”‘’（）【】《》「」『』…—–～〔〕〈〉·]/u
 
   function countChar(str, ch) {
     let n = 0
@@ -39,29 +41,255 @@ export function composer(require, parseLink, createDnsConfigUi) {
     return raw
   }
 
+  function isBlankLineAfterNewline(text, nlIndex) {
+    let k = nlIndex + 1
+    while (k < text.length && (text[k] === ' ' || text[k] === '\t' || text[k] === '\r')) k++
+    return k < text.length && text[k] === '\n'
+  }
+
+  function skipOptionalLinkWhitespace(text, start) {
+    let j = start, newlines = 0
+    while (j < text.length) {
+      const ch = text[j]
+      if (ch === ' ' || ch === '\t' || ch === '\r') { j++; continue }
+      if (ch === '\n') {
+        newlines++
+        if (newlines > 1 || isBlankLineAfterNewline(text, j)) return -1
+        j++
+        continue
+      }
+      break
+    }
+    return j
+  }
+
+  function parseMarkdownLinkDest(text, openParenIdx) {
+    let j = skipOptionalLinkWhitespace(text, openParenIdx + 1)
+    if (j < 0 || j >= text.length) return -1
+    if (text[j] === '<') {
+      j++
+      let closed = false
+      while (j < text.length) {
+        const ch = text[j]
+        if (ch === '\\' && j + 1 < text.length) { j += 2; continue }
+        if (ch === '>') { j++; closed = true; break }
+        if (ch === '<' || ch === '\r' || ch === '\n') return -1
+        j++
+      }
+      if (!closed) return -1
+    } else {
+      const destStart = j
+      let parenDepth = 0
+      while (j < text.length) {
+        const ch = text[j]
+        if (ch === '\\' && j + 1 < text.length) { j += 2; continue }
+        if (/[\s\u0000-\u001f\u007f]/.test(ch)) break
+        if (ch === '(') {
+          parenDepth++
+          if (parenDepth > 32) return -1
+          j++
+          continue
+        }
+        if (ch === ')') {
+          if (parenDepth === 0) break
+          parenDepth--
+          j++
+          continue
+        }
+        j++
+      }
+      if (j === destStart || parenDepth !== 0) return -1
+    }
+    const wsStart = j
+    j = skipOptionalLinkWhitespace(text, j)
+    if (j < 0 || j >= text.length) return -1
+    if (text[j] === ')') return j
+    if (j > wsStart && (text[j] === '"' || text[j] === "'" || text[j] === '(')) {
+      const openQ = text[j], closeQ = openQ === '(' ? ')' : openQ
+      j++
+      let closed = false
+      while (j < text.length) {
+        const ch = text[j]
+        if (ch === '\\' && j + 1 < text.length) { j += 2; continue }
+        if (openQ === '(' && ch === '(') return -1
+        if (ch === closeQ) { j++; closed = true; break }
+        if (ch === '\n' && isBlankLineAfterNewline(text, j)) return -1
+        j++
+      }
+      if (!closed) return -1
+      j = skipOptionalLinkWhitespace(text, j)
+      if (j < 0 || j >= text.length) return -1
+      if (text[j] === ')') return j
+    }
+    return -1
+  }
+
+  function computeExcludedRanges(text) {
+    const raw = []
+    const openBrackets = []
+    let i = 0
+    while (i < text.length) {
+      if (i === 0 || text[i - 1] === '\n') {
+        let p = i
+        while (p < text.length && (text[p] === ' ' || text[p] === '\t')) p++
+        const fenceChar = text[p]
+        if (fenceChar === '`' || fenceChar === '~') {
+          let q = p
+          while (q < text.length && text[q] === fenceChar) q++
+          const fenceLen = q - p
+          if (fenceLen >= 3) {
+            let eol = text.indexOf('\n', q)
+            if (eol < 0) eol = text.length
+            if (fenceChar === '~' || !text.slice(q, eol).includes('`')) {
+              let lineStart = eol < text.length ? eol + 1 : text.length
+              let closedEnd = -1
+              while (lineStart < text.length) {
+                const lineEnd = text.indexOf('\n', lineStart)
+                const rawLineEnd = lineEnd < 0 ? text.length : lineEnd
+                const nextLineStart = lineEnd < 0 ? text.length : lineEnd + 1
+                let c = lineStart
+                while (c < rawLineEnd && (text[c] === ' ' || text[c] === '\t')) c++
+                const closeStart = c
+                while (c < rawLineEnd && text[c] === fenceChar) c++
+                const closeLen = c - closeStart
+                while (c < rawLineEnd && (text[c] === ' ' || text[c] === '\t' || text[c] === '\r')) c++
+                if (closeLen >= fenceLen && c === rawLineEnd) {
+                  closedEnd = nextLineStart
+                  break
+                }
+                lineStart = nextLineStart
+              }
+              raw.push([i, closedEnd >= 0 ? closedEnd : text.length])
+              openBrackets.length = 0
+              i = closedEnd >= 0 ? closedEnd : text.length
+              continue
+            }
+          }
+        }
+      }
+
+      const ch = text[i]
+      if (ch === '\\' && i + 1 < text.length) { i += 2; continue }
+      if (ch === '\n') {
+        if (isBlankLineAfterNewline(text, i)) openBrackets.length = 0
+        i++
+        continue
+      }
+      if (ch === '`') {
+        let tickLen = 0
+        while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen++
+        let j = i + tickLen, matchedEnd = -1
+        while (j < text.length) {
+          if (text[j] === '`') {
+            let closeLen = 0
+            while (j + closeLen < text.length && text[j + closeLen] === '`') closeLen++
+            if (closeLen === tickLen) { matchedEnd = j + closeLen; break }
+            j += closeLen
+            continue
+          }
+          if (text[j] === '\n' && isBlankLineAfterNewline(text, j)) break
+          j++
+        }
+        if (matchedEnd >= 0) {
+          raw.push([i, matchedEnd])
+          i = matchedEnd
+        } else {
+          i += tickLen
+        }
+        continue
+      }
+      if (ch === '[') { openBrackets.push(i); i++; continue }
+      if (ch === ']') {
+        const labelStart = openBrackets.pop()
+        if (labelStart !== undefined && text[i + 1] === '(') {
+          const closeParen = parseMarkdownLinkDest(text, i + 1)
+          if (closeParen >= 0) {
+            raw.push([labelStart, closeParen + 1])
+            if (text[labelStart - 1] !== '!') openBrackets.length = 0
+            i = closeParen + 1
+            continue
+          }
+        }
+      }
+      i++
+    }
+    if (raw.length <= 1) return raw
+    raw.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    const merged = [raw[0]]
+    for (let k = 1; k < raw.length; k++) {
+      const prev = merged[merged.length - 1], curr = raw[k]
+      if (curr[0] <= prev[1]) prev[1] = Math.max(prev[1], curr[1])
+      else merged.push(curr)
+    }
+    return merged
+  }
+
   function extractLinks(text, maxLinks = MAX_BATCH_LINKS) {
-    if (typeof text !== 'string' || text.length > MAX_PASTE_TEXT) return []
+    if (typeof text !== 'string' || text.length > MAX_PASTE_TEXT || maxLinks <= 0) return []
+    const excluded = computeExcludedRanges(text)
     const results = []
+    const seenLookups = new Set()
+    let exIdx = 0
     URL_TOKEN_RE.lastIndex = 0
     for (const match of text.matchAll(URL_TOKEN_RE)) {
       const raw = trimMatchedUrl(match[0])
       if (!raw) continue
+      const rawStart = match.index
+      const rawEnd = rawStart + raw.length
+      while (exIdx < excluded.length && excluded[exIdx][1] <= rawStart) exIdx++
+      if (exIdx < excluded.length && excluded[exIdx][0] < rawEnd && excluded[exIdx][1] > rawStart) continue
       const link = parseLink(raw)
       if (!link) continue
-      results.push({ rawStart: match.index, rawEnd: match.index + raw.length, link })
-      if (results.length >= maxLinks) break
+      if (!seenLookups.has(link.lookup)) {
+        if (seenLookups.size >= maxLinks) continue
+        seenLookups.add(link.lookup)
+      }
+      results.push({ rawStart, rawEnd, link })
+      if (results.length >= MAX_BATCH_OCCURRENCES) break
     }
     return results
   }
 
-  async function readTitle(url, signal) {
-    const response = await fetch(`/feishu-link-preview?url=${encodeURIComponent(url)}`, {
-      credentials: 'same-origin', headers: { accept: 'application/json', 'x-dsh-inline-preview': '1' },
-      cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+  function waitRetry(ms, signal) {
+    if (signal.aborted) return Promise.resolve(false)
+    return new Promise(resolve => {
+      let done = false
+      const onAbort = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve(false)
+      }
+      const timer = setTimeout(() => {
+        if (done) return
+        done = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(true)
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
     })
-    if (!response.ok) return ''
-    const body = await response.json()
-    return body?.ok === true && typeof body.title === 'string' ? body.title.trim().replace(/\s+/gu, ' ') : ''
+  }
+
+  async function readTitle(url, signal, lang) {
+    const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000)
+    const langParam = lang === 'en' ? '&lang=en' : lang === 'zh' ? '&lang=zh' : ''
+    const endpoint = `/feishu-link-preview?url=${encodeURIComponent(url)}${langParam}`
+    for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS_MS.length; attempt++) {
+      if (deadline.aborted) return ''
+      const response = await fetch(endpoint, {
+        credentials: 'same-origin', headers: { accept: 'application/json', 'x-dsh-inline-preview': '1' },
+        cache: 'no-store', signal: deadline,
+      })
+      if (!response.ok) return ''
+      const body = await response.json()
+      if (body?.ok === true && typeof body.title === 'string') return body.title.trim().replace(/\s+/gu, ' ')
+      if (body?.ok === false && body?.error === 'busy' && attempt < BUSY_RETRY_DELAYS_MS.length && !deadline.aborted) {
+        if (!(await waitRetry(BUSY_RETRY_DELAYS_MS[attempt], deadline))) return ''
+        continue
+      }
+      return ''
+    }
+    return ''
   }
 
   function insertChip(api, start, end, pasteEnd, draftRev, ref, title, trailing) {
@@ -214,7 +442,9 @@ export function composer(require, parseLink, createDnsConfigUi) {
       if (!anyInserted && !stopped && !signal.aborted && api.current()) {
         const caret = api.actions.captureInsertion()
         if (caret.draftRev === expectedRev && caret.start === expectedCaret && caret.end === expectedCaret) {
-          api.unavailable(items[0].link.kind)
+          const hasFeishu = items.some(i => FEISHU_KINDS.has(i.link.kind))
+          const hasPublic = items.some(i => !FEISHU_KINDS.has(i.link.kind))
+          api.unavailable(hasFeishu && hasPublic ? 'mixed' : items[0].link.kind)
         }
       }
       return anyInserted
@@ -285,15 +515,20 @@ export function composer(require, parseLink, createDnsConfigUi) {
     const sessions = ctx.get('sessions')
     ctx.effect(() => ctx.locale.register(NS, {
       zh: {
+        lang: 'zh',
         document: '未读到飞书标题，已保留网址。请确认登录和文档权限，稍后可重新粘贴。',
         publicPage: '未能读取公开标题，已保留网址，可照常发送。',
+        mixed: '未能读取这些飞书与公开链接的标题，已保留全部网址。飞书链接请确认登录与权限，其余可照常发送。',
       },
       en: {
+        lang: 'en',
         document: 'Title unavailable; the URL is still here. Check your lark-cli sign-in and document access, then paste again shortly.',
         publicPage: 'No public title was available. The URL is still here and can be sent as usual.',
+        mixed: 'No titles were available for these Feishu and public links; all URLs are still here. Check your lark-cli sign-in and access for Feishu links, or send as usual.',
       },
     }), 'link-preview: paste feedback')
     const t = ctx.locale.bind(NS)
+    const currentLang = () => t('lang') === 'en' ? 'en' : 'zh'
     ctx.effect(() => ctx.locale.register(DNS_NS, {
       zh: {
         summaryDescription: '配置智能备用公共 DNS（默认开启）',
@@ -324,48 +559,69 @@ export function composer(require, parseLink, createDnsConfigUi) {
         saved: 'Saved.', stillPending: 'The previous save has not returned; retries are blocked. Leaving the page does not cancel the request.',
       },
     }), 'link-preview: DNS config locale')
+
+    const titleCache = new Map()
+    let cacheEpoch = 0
+    function clearTitleCache() {
+      cacheEpoch++
+      titleCache.clear()
+    }
+    function cacheKey(url, lang = currentLang()) {
+      return parseLink(url)?.kind === 'wiki_space' && lang === 'en' ? `${url}#lang=en` : url
+    }
+    function cachedTitle(url) {
+      const key = cacheKey(url)
+      const entry = titleCache.get(key)
+      if (!entry) return ''
+      if (entry.expiresAt <= Date.now()) {
+        titleCache.delete(key)
+        return ''
+      }
+      titleCache.delete(key)
+      titleCache.set(key, entry)
+      return entry.title
+    }
+    async function readTitleCached(url, signal) {
+      const lang = currentLang()
+      const key = cacheKey(url, lang)
+      const cached = cachedTitle(url)
+      if (cached) return cached
+      const epoch = cacheEpoch
+      const title = await readTitle(url, signal, lang)
+      if (title && !signal.aborted && epoch === cacheEpoch) {
+        const kind = parseLink(url)?.kind
+        const ttl = FEISHU_KINDS.has(kind) ? FEISHU_CACHE_TTL_MS : PUBLIC_CACHE_TTL_MS
+        titleCache.delete(key)
+        titleCache.set(key, { title, expiresAt: Date.now() + ttl })
+        if (titleCache.size > CLIENT_CACHE_MAX) titleCache.delete(titleCache.keys().next().value)
+      }
+      return title
+    }
+
     // The bundle page does not supply a row form. Follow the same Host namespace
     // through the shared settings service, without making paste depend on it.
     const { ConfigSlot, createDnsConfigStore } = createDnsConfigUi(require)
     ctx.inject(['configForms'], settingsCtx => {
       const forms = settingsCtx.get('configForms')
       const store = createDnsConfigStore({ form: forms.get('inline-link-preview') })
-      settingsCtx.effect(() => () => store.dispose(), 'link-preview: settings state')
+      let lastDnsFallback = store.getSnapshot().host.kind === 'ready' ? store.getSnapshot().host.value : undefined
+      const stopSyncCache = store.subscribe(() => {
+        const { host } = store.getSnapshot()
+        if (host.kind !== 'ready') return
+        if (lastDnsFallback !== undefined && host.value !== lastDnsFallback) clearTitleCache()
+        lastDnsFallback = host.value
+      })
+      settingsCtx.effect(() => () => { stopSyncCache(); store.dispose() }, 'link-preview: settings state')
       settingsCtx.effect(() => forms.whileServed(['inline-link-preview'], () =>
         settingsCtx.slots.inject('plugins.bundle.config', () => settingsCtx.slots.register({
           name: 'plugins.bundle.config', key: 'dsh-inline-link-preview', locale: DNS_NS,
         }, props => React.createElement(ConfigSlot, { ...props, store })))), 'link-preview: plugin settings')
     })
-    const titleCache = new Map()
-    function cachedTitle(url) {
-      const entry = titleCache.get(url)
-      if (!entry) return ''
-      if (entry.expiresAt <= Date.now()) {
-        titleCache.delete(url)
-        return ''
-      }
-      titleCache.delete(url)
-      titleCache.set(url, entry)
-      return entry.title
-    }
-    async function readTitleCached(url, signal) {
-      const cached = cachedTitle(url)
-      if (cached) return cached
-      const title = await readTitle(url, signal)
-      if (title && !signal.aborted) {
-        const kind = parseLink(url)?.kind
-        const ttl = FEISHU_KINDS.has(kind) ? FEISHU_CACHE_TTL_MS : PUBLIC_CACHE_TTL_MS
-        titleCache.delete(url)
-        titleCache.set(url, { title, expiresAt: Date.now() + ttl })
-        if (titleCache.size > CLIENT_CACHE_MAX) titleCache.delete(titleCache.keys().next().value)
-      }
-      return title
-    }
 
     ctx.effect(() => {
       const unregister = ctx.get('inputTriggers').registerSource(source)
       return () => {
-        titleCache.clear()
+        clearTitleCache()
         if (typeof unregister === 'function') unregister()
       }
     }, 'link-preview: native reference codec')
@@ -390,7 +646,7 @@ export function composer(require, parseLink, createDnsConfigUi) {
             input.state.getSnapshot().phase === 'plain'
           const result = pasteLink(data.getData('text/plain'), {
             session: binding.ctx, actions: inputActions, current, cachedTitle, readTitle: readTitleCached,
-            unavailable: kind => input.notify('error', t(FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
+            unavailable: kind => input.notify('error', t(kind === 'mixed' ? 'mixed' : FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
           }, controller.signal)
           if (result === null) return
           event.preventDefault()
@@ -411,5 +667,5 @@ export function composer(require, parseLink, createDnsConfigUi) {
     }
     ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, id: SOURCE, order: 10 }, PasteScope))
   }
-  return { inject: ['slots', 'sessions', 'conversation', 'inputTriggers', 'locale'], apply, parseLink, extractLinks, pasteLink, watchInterruptions }
+  return { inject: ['slots', 'sessions', 'conversation', 'inputTriggers', 'locale'], apply, parseLink, extractLinks, pasteLink, watchInterruptions, readTitle }
 }

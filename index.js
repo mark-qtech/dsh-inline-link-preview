@@ -1,5 +1,7 @@
 import { constants as fsConstants } from 'node:fs'
-import { access } from 'node:fs/promises'
+import { access, stat } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { runFeishuProcess } from './feishu-process.js'
 import z from '@deepseek-ai/schemastery'
 import { parseLink } from './link-policy.js'
@@ -22,13 +24,6 @@ const MAX_FEISHU_INFLIGHT = 2
 // counted until its wrapper really closes, including across per-profile resets.
 const liveFeishuJobs = new Set()
 const MAX_TITLE = 200
-const CLI_CANDIDATES = [
-  process.env.LARK_CLI_PATH,
-  '/opt/homebrew/bin/lark-cli',
-  '/usr/local/bin/lark-cli',
-].filter((candidate) => typeof candidate === 'string' && candidate.length > 0)
-
-let cliPathPromise
 
 export const inject = ['webServer', 'connection']
 // Volatile settings are visible to the host configuration form without a remount.
@@ -75,20 +70,126 @@ function sendEmpty(res, statusCode) {
   res.end()
 }
 
-async function resolveCliPath() {
-  cliPathPromise ??= (async () => {
-    for (const candidate of CLI_CANDIDATES) {
-      try {
-        await access(candidate, fsConstants.X_OK)
-        return candidate
-      } catch {
-        // Try the next candidate.
-      }
+export function buildCliCandidates({ env = process.env, platform = process.platform, homedir = os.homedir() } = {}) {
+  const seen = new Set()
+  const candidates = []
+  const add = candidate => {
+    if (typeof candidate !== 'string') return
+    const trimmed = candidate.trim()
+    if (!trimmed || seen.has(trimmed)) return
+    seen.add(trimmed)
+    candidates.push(trimmed)
+  }
+
+  const explicit = typeof env.LARK_CLI_PATH === 'string' ? env.LARK_CLI_PATH.trim() : ''
+  if (explicit) {
+    add(explicit)
+    if (platform === 'win32' && !/\.(?:cmd|exe|bat)$/i.test(explicit)) {
+      add(`${explicit}.cmd`)
+      add(`${explicit}.exe`)
     }
-    return 'lark-cli'
-  })()
-  return cliPathPromise
+  }
+
+  if (platform === 'win32') {
+    const p = path.win32
+    if (env.APPDATA) {
+      add(p.join(env.APPDATA, 'npm', 'lark-cli.cmd'))
+      add(p.join(env.APPDATA, 'npm', 'lark-cli.exe'))
+    }
+    if (env.LOCALAPPDATA) {
+      add(p.join(env.LOCALAPPDATA, 'pnpm', 'lark-cli.cmd'))
+      add(p.join(env.LOCALAPPDATA, 'pnpm', 'lark-cli.exe'))
+    }
+    if (env.PNPM_HOME) {
+      add(p.join(env.PNPM_HOME, 'lark-cli.cmd'))
+      add(p.join(env.PNPM_HOME, 'lark-cli.exe'))
+    }
+    const voltaHome = (typeof env.VOLTA_HOME === 'string' && env.VOLTA_HOME.trim()) || (homedir ? p.join(homedir, '.volta') : '')
+    if (voltaHome) {
+      add(p.join(voltaHome, 'bin', 'lark-cli.cmd'))
+      add(p.join(voltaHome, 'bin', 'lark-cli.exe'))
+    }
+    if (homedir) {
+      add(p.join(homedir, '.local', 'bin', 'lark-cli.cmd'))
+      add(p.join(homedir, '.local', 'bin', 'lark-cli.exe'))
+      add(p.join(homedir, '.pnpm-global', 'bin', 'lark-cli.cmd'))
+      add(p.join(homedir, '.pnpm-global', 'bin', 'lark-cli.exe'))
+    }
+    const rawPath = env.PATH || env.Path || ''
+    for (const dir of rawPath.split(';')) {
+      const trimmed = dir.trim()
+      if (!trimmed) continue
+      add(p.join(trimmed, 'lark-cli.exe'))
+      add(p.join(trimmed, 'lark-cli.cmd'))
+    }
+  } else {
+    const p = path.posix
+    add('/opt/homebrew/bin/lark-cli')
+    add('/home/linuxbrew/.linuxbrew/bin/lark-cli')
+    add('/usr/local/bin/lark-cli')
+    if (homedir) add(p.join(homedir, '.local', 'bin', 'lark-cli'))
+    const voltaHome = (typeof env.VOLTA_HOME === 'string' && env.VOLTA_HOME.trim()) || (homedir ? p.join(homedir, '.volta') : '')
+    if (voltaHome) add(p.join(voltaHome, 'bin', 'lark-cli'))
+    if (env.PNPM_HOME) add(p.join(env.PNPM_HOME.trim(), 'lark-cli'))
+    if (homedir) add(p.join(homedir, '.pnpm-global', 'bin', 'lark-cli'))
+    for (const dir of (env.PATH || '').split(':')) {
+      const trimmed = dir.trim()
+      if (trimmed) add(p.join(trimmed, 'lark-cli'))
+    }
+  }
+  return candidates
 }
+
+export function createCliResolver({ env = process.env, platform = process.platform, homedir, probe } = {}) {
+  let cachedPath = null
+  let inflightProbe = null
+  let generation = 0
+  const checkCandidate = probe ?? (async candidate => {
+    try {
+      const info = await stat(candidate)
+      if (!info.isFile()) return false
+      const mode = /\.cmd$/i.test(candidate) || platform === 'win32' ? fsConstants.R_OK : fsConstants.X_OK
+      await access(candidate, mode)
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  async function resolve() {
+    if (cachedPath) return cachedPath
+    if (inflightProbe) return inflightProbe
+    const gen = generation
+    const run = (async () => {
+      const candidates = buildCliCandidates({ env, platform, homedir: homedir ?? os.homedir() })
+      for (const candidate of candidates) {
+        if (await checkCandidate(candidate)) {
+          if (gen === generation) cachedPath = candidate
+          return candidate
+        }
+      }
+      return 'lark-cli'
+    })()
+    inflightProbe = run
+    try {
+      return await run
+    } finally {
+      if (inflightProbe === run) inflightProbe = null
+    }
+  }
+
+  function invalidate(failedPath) {
+    if (!failedPath || cachedPath === failedPath) {
+      generation++
+      cachedPath = null
+      inflightProbe = null
+    }
+  }
+
+  return { resolve, invalidate }
+}
+
+const defaultCliResolver = createCliResolver()
 
 export function parseLooseJson(text) {
   if (typeof text !== 'string') return null
@@ -105,7 +206,8 @@ export function parseLooseJson(text) {
   return null
 }
 
-export function feishuInspectCommand(url) {
+export function feishuInspectCommand(url, lang = 'zh') {
+  const safeLang = lang === 'en' ? 'en' : 'zh'
   let parsedUrl = null
   try { parsedUrl = new URL(url) } catch {}
   const pathname = parsedUrl ? parsedUrl.pathname.replace(/\/$/, '') : ''
@@ -127,7 +229,7 @@ export function feishuInspectCommand(url) {
   if (spaceMatch) {
     const spaceId = spaceMatch[1]
     return {
-      args: ['wiki', 'spaces', 'get', `--space-id=${spaceId}`, '--lang', 'zh', '--as', 'user', '--format', 'json'],
+      args: ['wiki', 'spaces', 'get', `--space-id=${spaceId}`, '--lang', safeLang, '--as', 'user', '--format', 'json'],
       extractTitle(data) {
         const space = data?.space
         if (!space || typeof space !== 'object' || Array.isArray(space) || space.space_id !== spaceId) return ''
@@ -183,15 +285,30 @@ export function feishuInspectCommand(url) {
   }
 }
 
-async function inspectFeishu(url, signal) {
+async function inspectFeishu(url, signal, { lang } = {}) {
   signal?.throwIfAborted()
-  const cli = await resolveCliPath()
+  const cli = await defaultCliResolver.resolve()
   signal?.throwIfAborted()
-  const spec = feishuInspectCommand(url)
+  const spec = feishuInspectCommand(url, lang)
   // The public CLI launcher can itself wait on a native child. Killing just the
   // launcher may orphan that child, so abort releases subscribers but the
   // producer keeps its slot until the launched process closes naturally.
-  const stdout = await runFeishuProcess(cli, spec.args, { signal })
+  let stdout
+  try {
+    stdout = await runFeishuProcess(cli, spec.args, { signal })
+  } catch (error) {
+    if (error?.code !== 'FEISHU_SPAWN_FAILED') throw error
+    defaultCliResolver.invalidate(cli)
+    if (cli === 'lark-cli' || signal?.aborted) throw error
+    const retryCli = await defaultCliResolver.resolve()
+    if (retryCli === cli) throw error
+    try {
+      stdout = await runFeishuProcess(retryCli, spec.args, { signal })
+    } catch (retryError) {
+      if (retryError?.code === 'FEISHU_SPAWN_FAILED') defaultCliResolver.invalidate(retryCli)
+      throw retryError
+    }
+  }
   signal?.throwIfAborted()
 
   const parsed = parseLooseJson(stdout)
@@ -253,9 +370,10 @@ export function createMetadataLookup({
     })
   }
 
-  const lookup = async (target, callerSignal) => {
+  const lookup = async (target, callerSignal, options) => {
     if (callerSignal?.aborted) return unavailable()
-    const key = target.lookup
+    const safeLang = options?.lang === 'en' ? 'en' : 'zh'
+    const key = target.kind === 'wiki_space' && safeLang === 'en' ? `${target.lookup}#lang=en` : target.lookup
     const docJob = isDoc(target.kind)
     const cached = cache.get(key)
     if (cached?.expiresAt > Date.now()) return cached.value
@@ -292,7 +410,7 @@ export function createMetadataLookup({
         // not hang subscribers, but continues occupying its physical slot.
         const timer = setTimeout(() => job.controller.abort(), INSPECT_TIMEOUT_MS)
         timer.unref?.()
-        try { return await inspectDocument(key, job.controller.signal) }
+        try { return await inspectDocument(target.lookup, job.controller.signal, { lang: safeLang }) }
         finally { clearTimeout(timer) }
       }
       const allowUrl = url => allowedHop(target.kind, url)
@@ -474,9 +592,11 @@ export function createHandler(ctx, metadataFor = createMetadataLookup()) {
     // OPTIONS is not permitted above. It supplements, never replaces, owner auth.
     if (req.method === 'GET' && req.headers?.['x-dsh-inline-preview'] !== '1') return sendEmpty(res, 403)
 
-    let requested
+    let requested, lang = 'zh'
     try {
-      requested = new URL(String(req.url), 'http://dsh.internal').searchParams.get('url')
+      const parsedUrl = new URL(String(req.url), 'http://dsh.internal')
+      requested = parsedUrl.searchParams.get('url')
+      if (parsedUrl.searchParams.get('lang') === 'en') lang = 'en'
     } catch {
       requested = null
     }
@@ -502,7 +622,7 @@ export function createHandler(ctx, metadataFor = createMetadataLookup()) {
     try {
       if (alreadyClosed()) disconnect()
       if (controller.signal.aborted) return
-      const result = await metadataFor(target, controller.signal)
+      const result = await metadataFor(target, controller.signal, { lang })
       if (!controller.signal.aborted && !alreadyClosed()) sendJson(res, 200, result)
     } finally {
       req.removeListener?.('aborted', disconnect)

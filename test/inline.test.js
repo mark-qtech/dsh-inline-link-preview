@@ -495,3 +495,177 @@ test('batch paste enforces 30-link cap and fires at most one notice only on tota
   assert.equal(c.s.chips.length, 1)
   assert.equal(c.s.notices, 0)
 })
+
+test('extractLinks skips fenced code blocks, inline code, and Markdown named links while preserving bare autolinks', async () => {
+  const input = [
+    '```ts',
+    'const ignored1 = "https://example.com/in-backtick-fence"',
+    '```',
+    '  ~~~md',
+    '  https://example.com/in-tilde-fence',
+    '  ~~~',
+    '````markdown',
+    '```',
+    'https://example.com/in-4tick-fence',
+    '```',
+    '````',
+    '```https://example.com/single-line-triple-code``` and https://example.com/after-triple-inline',
+    'Inline `https://example.com/inline` and ``https://example.com/double-inline`` and stray ` https://example.com/after-stray-tick',
+    'Named [Wiki](https://en.wikipedia.org/wiki/C_(programming_language)) and [Title](https://example.com/titled "Tip") and [Angle](<https://example.com/angled>)',
+    'Nested [![badge](https://example.com/badge.png)](https://example.com/outer-link)',
+    'Keep <https://example.com/autolink> and [not-closed](https://example.com/unclosed',
+  ].join('\n')
+
+  const matches = plugin.extractLinks(input)
+  assert.deepEqual(Array.from(matches, m => m.link.lookup), [
+    'https://example.com/after-triple-inline',
+    'https://example.com/after-stray-tick',
+    'https://example.com/autolink',
+    'https://example.com/unclosed',
+  ])
+
+  const { api, s } = actionsFor('', 0)
+  assert.equal(await plugin.pasteLink('See <https://example.com/autolink> and [doc](https://example.com/md)', api, signal()), true)
+  assert.deepEqual(s.requests, ['https://example.com/autolink'])
+  assert.equal(s.text, 'See <\ufffc> and [doc](https://example.com/md)')
+})
+
+test('extractLinks caps at 30 deduplicated lookups while replacing duplicates up to 120 occurrences', async () => {
+  const unique31 = Array.from({ length: 31 }, (_, i) => `https://example.com/d/${i}`)
+  // 30 unique URLs repeated twice (60 items) + 31st unique URL + duplicate of #0.
+  const repeated = [...unique31.slice(0, 30), ...unique31.slice(0, 30), unique31[30], unique31[0]]
+  const extracted = plugin.extractLinks(repeated.join('\n'))
+  assert.equal(new Set(extracted.map(m => m.link.lookup)).size, 30)
+  assert.equal(extracted.length, 61)
+  assert.equal(extracted.some(m => m.link.lookup === unique31[30]), false)
+
+  const { api, s } = actionsFor('', 0)
+  assert.equal(await plugin.pasteLink(repeated.join('\n'), api, signal()), true)
+  assert.equal(s.requests.length, 30)
+  assert.equal(s.chips.length, 61)
+  assert.ok(s.text.includes(unique31[30]))
+
+  // Safety occurrence cap (120) for repeated occurrences of a single link.
+  const spam = Array.from({ length: 130 }, () => 'https://example.com/same').join(' ')
+  assert.equal(plugin.extractLinks(spam).length, 120)
+})
+
+test('expanded CJK_STOP_RE trims ellipsis, dashes, fullwidth tilde, brackets, and middle dot without touching ASCII - or ~', () => {
+  const input = [
+    '看 https://example.com/a-b~c…',
+    '还有 https://example.com/two—说明',
+    '以及 https://example.com/three–说明',
+    '范围 https://example.com/four～五',
+    '括号 〔https://example.com/five〕 〈https://example.com/six〉',
+    '分隔 https://example.com/seven·更多',
+  ].join('\n')
+  assert.deepEqual(Array.from(plugin.extractLinks(input), m => m.link.lookup), [
+    'https://example.com/a-b~c',
+    'https://example.com/two',
+    'https://example.com/three',
+    'https://example.com/four',
+    'https://example.com/five',
+    'https://example.com/six',
+    'https://example.com/seven',
+  ])
+})
+
+test('pasteBatch differentiates all-Feishu, all-public, and mixed total failures', async () => {
+  for (const [label, urls, expectedKind] of [
+    ['all-feishu', [doc, wiki], 'docx'],
+    ['all-public', ['https://example.com/1', 'https://example.com/2'], 'web'],
+    ['mixed', [doc, 'https://example.com/1'], 'mixed'],
+  ]) {
+    const { api, s } = actionsFor('', 0)
+    const notices = []
+    api.readTitle = async () => ''
+    api.unavailable = kind => { s.notices++; notices.push(kind) }
+    assert.equal(await plugin.pasteLink(urls.join('\n'), api, signal()), false, label)
+    assert.deepEqual(notices, [expectedKind], label)
+  }
+})
+
+test('readTitle retries busy errors with 200ms/500ms backoff, stops on non-busy or abort, and passes lang', async () => {
+  const responses = []
+  const fetched = []
+  const delays = []
+  let timerId = 0
+  const pendingTimers = new Map()
+  let loaded
+  const clientCode = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(clientCode, {
+    window: { __ModuleLoader__: { load(mod) { loaded = mod.factory(() => ({})) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout(fn, ms) {
+      const id = ++timerId
+      delays.push(ms)
+      pendingTimers.set(id, fn)
+      queueMicrotask(() => {
+        const cb = pendingTimers.get(id)
+        if (cb) { pendingTimers.delete(id); cb() }
+      })
+      return id
+    },
+    clearTimeout(id) { pendingTimers.delete(id) },
+    async fetch(url, init) {
+      fetched.push({ url, init })
+      const next = responses.shift()
+      return { ok: next.ok ?? true, async json() { return next.body } }
+    },
+  })
+
+  // Succeeds on 3rd attempt after two busy responses (delays: 200ms, 500ms).
+  responses.push(
+    { body: { ok: false, error: 'busy' } },
+    { body: { ok: false, error: 'busy' } },
+    { body: { ok: true, title: '  Retried\tTitle  ' } },
+  )
+  assert.equal(await loaded.readTitle('https://example.com/r1', signal(), 'en'), 'Retried Title')
+  assert.deepEqual(delays, [200, 500])
+  assert.equal(fetched.length, 3)
+  assert.ok(fetched[0].url.endsWith('&lang=en'))
+
+  // Exhausts max 2 retries (3 total attempts) when still busy.
+  fetched.length = 0; delays.length = 0
+  responses.push(
+    { body: { ok: false, error: 'busy' } },
+    { body: { ok: false, error: 'busy' } },
+    { body: { ok: false, error: 'busy' } },
+  )
+  assert.equal(await loaded.readTitle('https://example.com/r2', signal()), '')
+  assert.equal(fetched.length, 3)
+  assert.deepEqual(delays, [200, 500])
+
+  // Does not retry non-busy unavailable error.
+  fetched.length = 0; delays.length = 0
+  responses.push({ body: { ok: false, error: 'unavailable' } })
+  assert.equal(await loaded.readTitle('https://example.com/r3', signal(), 'zh'), '')
+  assert.equal(fetched.length, 1)
+  assert.deepEqual(delays, [])
+  assert.ok(fetched[0].url.endsWith('&lang=zh'))
+
+  // Abort during backoff returns immediately without issuing another fetch.
+  let manualCb
+  const ctrl = new AbortController()
+  let loadedManual
+  vm.runInNewContext(clientCode, {
+    window: { __ModuleLoader__: { load(mod) { loadedManual = mod.factory(() => ({})) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout(fn) { manualCb = fn; return 99 },
+    clearTimeout() { manualCb = null },
+    async fetch() {
+      return { ok: true, async json() { return { ok: false, error: 'busy' } } }
+    },
+  })
+  const pending = loadedManual.readTitle('https://example.com/r4', ctrl.signal)
+  await new Promise(setImmediate)
+  assert.equal(typeof manualCb, 'function')
+  ctrl.abort()
+  assert.equal(await pending, '')
+  assert.equal(manualCb, null)
+})
+

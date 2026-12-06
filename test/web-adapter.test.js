@@ -181,3 +181,44 @@ test('extractWebAdapterTitle fails closed on hostile getters and proxies', () =>
   assert.equal(extractWebAdapterTitle(crate, badProxy), null)
   assert.equal(reads, 0)
 })
+
+test('parseWebAdapter supports percent-encoded slugs on Reddit/StackExchange while rejecting encoded IDs or unsafe slugs', () => {
+  assert.deepEqual(
+    parseWebAdapter('https://stackoverflow.com/questions/11227809/%E4%B8%BA%E4%BB%80%E4%B9%88-sorted-array'),
+    {
+      provider: 'stackexchange',
+      mode: 'json',
+      id: '11227809',
+      site: 'stackoverflow',
+      metadataUrl: 'https://api.stackexchange.com/2.3/questions/11227809?site=stackoverflow',
+    },
+  )
+  assert.deepEqual(
+    parseWebAdapter('https://www.reddit.com/r/LocalLLaMA/comments/1abcde/%E6%B7%B1%E5%BA%A6%E6%B1%82%E7%B4%A2_r1/'),
+    {
+      provider: 'reddit',
+      mode: 'json',
+      id: 'LocalLLaMA/1abcde',
+      metadataUrl: 'https://www.reddit.com/oembed?url=https%3A%2F%2Fwww.reddit.com%2Fr%2FLocalLLaMA%2Fcomments%2F1abcde%2F',
+    },
+  )
+
+  for (const rejected of [
+    'https://stackoverflow.com/questions/%31%31%32%32/slug',
+    'https://stackoverflow.com/questions/11227809/%2e%2e',
+    'https://stackoverflow.com/questions/11227809/foo%2fbar',
+    'https://stackoverflow.com/questions/11227809/foo%5cbar',
+    'https://www.reddit.com/r/Local%5FLLaMA/comments/1abcde/slug/',
+    'https://www.reddit.com/r/LocalLLaMA/comments/%31abcde/slug/',
+    'https://www.reddit.com/r/LocalLLaMA/comments/1abcde/%2e%2e/',
+    'https://www.reddit.com/r/LocalLLaMA/comments/1abcde/foo%2fbar/',
+    'https://huggingface.co/deepseek%2dai/DeepSeek-R1',
+    'https://crates.io/crates/%73erde',
+    'https://pypi.org/project/requests/2.32.%33',
+    'https://rubygems.org/gems/%72ails',
+    'https://open.spotify.com/track/%34cOdK2wGLETKBW3PvgPWqT',
+  ]) {
+    assert.equal(parseWebAdapter(rejected), null, rejected)
+  }
+})
+

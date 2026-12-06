@@ -15,6 +15,9 @@ const MAX_PREFIX = 128 * 1024
 const MAX_DNS_RESPONSE = 16 * 1024
 const MAX_WIRE = 512 * 1024 // HTTP bytes across all hops, including headers and chunk framing
 const MAX_IP_TRIES = 2
+const PER_IP_CONNECT_MS = 2_800
+const PRIMARY_SNIFF_BYTES = 1024
+const EXTENDED_SNIFF_BYTES = 4096
 const MAX_DNS_CACHE_ENTRIES = 256
 const MAX_TARGET_H2_SESSIONS = 32
 const TARGET_H2_IDLE_MS = 45_000
@@ -658,7 +661,13 @@ async function openTargetHttps(url, ip, signal, budget, track, accept = 'text/ht
     try {
       return await openH2Stream(cacheState, key, existing, url, signal, budget, track, accept)
     } catch (error) {
-      if (!(error instanceof H2TransportError)) throw error
+      if (!(error instanceof H2TransportError)) {
+        if (signal.aborted && cacheState.targetH2Sessions.get(key) === existing && existing.active === 0) {
+          cacheState.targetH2Sessions.delete(key)
+          try { existing.session.close() } catch {}
+        }
+        throw error
+      }
       signal.throwIfAborted()
       if (budget.left <= 0) throw unavailable()
       if (cacheState.targetH2Sessions.get(key) === existing) cacheState.targetH2Sessions.delete(key)
@@ -672,7 +681,15 @@ async function openTargetHttps(url, ip, signal, budget, track, accept = 'text/ht
   }
   if (socket.alpnProtocol === 'h2') {
     const entry = createTargetH2Entry(cacheState, key, url, socket)
-    return await openH2Stream(cacheState, key, entry, url, signal, budget, track, accept)
+    try {
+      return await openH2Stream(cacheState, key, entry, url, signal, budget, track, accept)
+    } catch (error) {
+      if (signal.aborted && cacheState.targetH2Sessions.get(key) === entry && entry.active === 0) {
+        cacheState.targetH2Sessions.delete(key)
+        try { entry.session.close() } catch {}
+      }
+      throw error
+    }
   }
   try {
     return await openPage(url, ip, signal, budget, track, accept, true, socket)
@@ -721,7 +738,8 @@ function openPage(url, address, signal, budget, track, accept = 'text/html, appl
 
 async function openWithFallback(url, ips, signal, budget, track, accept, identify, attempted, cacheState) {
   let tried = 0
-  for (const ip of ips) {
+  for (let idx = 0; idx < ips.length; idx++) {
+    const ip = ips[idx]
     if (tried >= MAX_IP_TRIES) break
     signal.throwIfAborted()
     if (budget.left <= 0) throw unavailable()
@@ -730,15 +748,27 @@ async function openWithFallback(url, ips, signal, budget, track, accept, identif
       attempted.add(ip)
     }
     tried++
+    const hasFallback = tried < MAX_IP_TRIES && ips.slice(idx + 1).some(nextIp => !attempted || !attempted.has(nextIp))
+    let ipControl, ipTimer
+    const attemptSignal = hasFallback
+      ? (() => {
+        ipControl = new AbortController()
+        ipTimer = setTimeout(() => ipControl.abort(), PER_IP_CONNECT_MS)
+        ipTimer?.unref?.()
+        return AbortSignal.any([signal, ipControl.signal])
+      })()
+      : signal
     try {
       if (identify && cacheState && url.protocol === 'https:') {
-        return await openTargetHttps(url, ip, signal, budget, track, accept, cacheState)
+        return await openTargetHttps(url, ip, attemptSignal, budget, track, accept, cacheState)
       }
-      return await openPage(url, ip, signal, budget, track, accept, identify)
+      return await openPage(url, ip, attemptSignal, budget, track, accept, identify)
     } catch (error) {
       signal.throwIfAborted()
       if (budget.left < 0) throw unavailable()
-      if (tried >= MAX_IP_TRIES || ip === ips.at(-1)) throw error
+      if (!hasFallback || tried >= MAX_IP_TRIES) throw error
+    } finally {
+      if (ipTimer !== undefined) clearTimeout(ipTimer)
     }
   }
   throw unavailable()
@@ -1106,8 +1136,17 @@ async function htmlPrefix(res, mime, stopAfterHead = false) {
   } finally {
     decoded.close()
   }
-  const sniff = prefix.toString('latin1', 0, Math.min(size, 1024))
-  const decoder = new TextDecoder(mime.params.get('charset') ?? metaCharset(sniff, mime.essence === 'application/xhtml+xml') ?? 'utf-8', { fatal: true })
+  const xml = mime.essence === 'application/xhtml+xml'
+  let charset = mime.params.get('charset')
+  if (charset == null) {
+    const sniff = prefix.toString('latin1', 0, Math.min(size, PRIMARY_SNIFF_BYTES))
+    charset = metaCharset(sniff, xml)
+    if (charset === undefined && size > PRIMARY_SNIFF_BYTES) {
+      const extended = prefix.toString('latin1', 0, Math.min(size, EXTENDED_SNIFF_BYTES))
+      charset = metaCharset(extended, xml)
+    }
+  }
+  const decoder = new TextDecoder(charset ?? 'utf-8', { fatal: true })
   if (!['utf-8', 'gbk', 'gb18030', 'windows-1252', 'shift_jis', 'big5', 'euc-kr', 'windows-1251'].includes(decoder.encoding)) throw unavailable()
   // A capped/early-stopped prefix may end halfway through a character; don't replace it or discard the valid head.
   const html = decoder.decode(prefix.subarray(0, size), { stream: truncated })
@@ -1173,7 +1212,8 @@ async function readChain(url, allowUrl, resolver, signal, publicDnsFallback, mod
       if (res.statusCode !== 200 || /^\s*attachment\b/i.test(header(res, 'content-disposition') ?? '')) throw unavailable()
       const mime = new MIMEType(header(res, 'content-type') ?? '')
       if (mode === 'json') {
-        if (mime.essence !== 'application/json' || (mime.params.get('charset') ?? 'utf-8').toLowerCase() !== 'utf-8') throw unavailable()
+        const jsonCharset = (mime.params.get('charset') ?? 'utf-8').toLowerCase()
+        if (mime.essence !== 'application/json' || (jsonCharset !== 'utf-8' && jsonCharset !== 'utf8')) throw unavailable()
         const data = await jsonBody(res, MAX_PREFIX, true)
         if (budget.left < 0) throw unavailable()
         return data

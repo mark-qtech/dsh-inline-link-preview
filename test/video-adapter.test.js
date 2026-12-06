@@ -228,19 +228,22 @@ test('return Vimeo title only for Vimeo provider and matching video_id', () => {
   ]) assert.equal(extractVideoTitle(vimeoPage, bad), null)
 })
 
-test('normalize dangerous title characters and enforce the 200-unit input cap', () => {
+test('normalize dangerous title characters, enforce 1000-unit input cap, and safely truncate at 200 units', () => {
   const raw = '\u0000Atlas\u001b\u202e\u2066\u200e\u200b\n   工\u202c具\u0007\u2069\ufffc'
   assert.equal(extractVideoTitle(ytPage, ytData({ title: raw })), 'Atlas 工具')
   assert.equal(extractVideoTitle(bvPage, bvData({ title: '\t 天\r\n空 \f🛶 ' })), '天 空 🛶')
   assert.equal(extractVideoTitle(ytPage, ytData({ title: 'a\ud800b\udc00' })), 'ab')
-  for (const title of ['', ' \t\n', '\u202e\u2066\u200b', null, 3, {}, [], 'a'.repeat(201)]) {
+  for (const title of ['', ' \t\n', '\u202e\u2066\u200b', null, 3, {}, [], 'a'.repeat(1001)]) {
     assert.equal(extractVideoTitle(ytPage, ytData({ title })), null, String(title))
     assert.equal(extractVideoTitle(bvPage, bvData({ title })), null, String(title))
   }
   assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(200) })), 'x'.repeat(200))
   assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(198) + '📺' })), 'x'.repeat(198) + '📺')
-  assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(199) + '📺' })), null)
-  assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(200) + '\u202e' })), null)
+  assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(200) + '\u202e' })), 'x'.repeat(200))
+  assert.equal(extractVideoTitle(ytPage, ytData({ title: 'a'.repeat(201) })), 'a'.repeat(199) + '…')
+  assert.equal(extractVideoTitle(bvPage, bvData({ title: 'a'.repeat(1000) })), 'a'.repeat(199) + '…')
+  assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(199) + '📺' })), 'x'.repeat(199) + '…')
+  assert.equal(extractVideoTitle(ytPage, ytData({ title: 'x'.repeat(198) + '📺' + 'z' })), 'x'.repeat(198) + '…')
 })
 
 test('validate every page descriptor before extracting a title', () => {

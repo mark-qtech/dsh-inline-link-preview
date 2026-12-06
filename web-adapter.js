@@ -61,6 +61,17 @@ function hasDotSegment(path) {
   return path.split('/').some(seg => seg === '.' || seg === '..')
 }
 
+function validIgnoredSlug(rawSlug) {
+  if (rawSlug === undefined || rawSlug === '') return true
+  try {
+    const slug = decodeURIComponent(rawSlug)
+    return slug !== '.' && slug !== '..' && !slug.includes('/') && !slug.includes('\\') &&
+      !UNSAFE_DECODED_URL.test(slug)
+  } catch {
+    return false
+  }
+}
+
 function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -185,8 +196,6 @@ export function parseWebAdapter(input) {
       return metadataUrl ? Object.freeze({ ...descriptor, metadataUrl }) : null
     }
 
-    if (path.includes('%')) return null
-
     if (host === 'huggingface.co' || host === 'www.huggingface.co') {
       const parts = path.slice(1).split('/')
       if (parts.at(-1) === '') parts.pop()
@@ -245,16 +254,16 @@ export function parseWebAdapter(input) {
       if (seSub && validSeSite(seSub[1])) site = seSub[1]
     }
     if (site) {
-      const m = /^\/questions\/([1-9]\d{0,10})(?:\/[^/]*)?\/?$/.exec(path)
-      if (!m || !Number.isSafeInteger(Number(m[1]))) return null
+      const m = /^\/questions\/([1-9]\d{0,10})(?:\/([^/]*))?\/?$/.exec(path)
+      if (!m || !Number.isSafeInteger(Number(m[1])) || !validIgnoredSlug(m[2])) return null
       const descriptor = { provider: 'stackexchange', mode: 'json', id: m[1], site }
       const metadataUrl = buildMetadataUrl(descriptor)
       return metadataUrl ? Object.freeze({ ...descriptor, metadataUrl }) : null
     }
 
     if (host === 'reddit.com' || host === 'www.reddit.com' || host === 'old.reddit.com') {
-      const m = /^\/r\/([A-Za-z0-9_]{1,32})\/comments\/([A-Za-z0-9]{4,12})(?:\/[^/]*)?\/?$/.exec(path)
-      if (!m) return null
+      const m = /^\/r\/([A-Za-z0-9_]{1,32})\/comments\/([A-Za-z0-9]{4,12})(?:\/([^/]*))?\/?$/.exec(path)
+      if (!m || !validIgnoredSlug(m[3])) return null
       const descriptor = { provider: 'reddit', mode: 'json', id: `${m[1]}/${m[2]}` }
       const metadataUrl = buildMetadataUrl(descriptor)
       return metadataUrl ? Object.freeze({ ...descriptor, metadataUrl }) : null

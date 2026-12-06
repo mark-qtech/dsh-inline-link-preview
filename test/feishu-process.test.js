@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { getEventListeners } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { runFeishuProcess } from '../feishu-process.js'
+import { parseWindowsCmdWrapper, runFeishuProcess } from '../feishu-process.js'
 
 const LIMIT = 2 * 1024 * 1024
 const turn = () => new Promise(resolve => setImmediate(resolve))
@@ -211,3 +214,61 @@ test('abort after a successful close does not change the result or leak listener
   assert.equal(value, 'complete')
   assert.equal(observed.state.killCalls, 0)
 })
+
+test('parseWindowsCmdWrapper validates npm/pnpm shims and rejects traversal or unsafe targets', () => {
+  assert.equal(
+    parseWindowsCmdWrapper(
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\lark-cli.cmd',
+      '@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\node_modules\\@larksuite\\cli\\bin\\lark-cli.js" %*\r\n)',
+      path.win32,
+    ),
+    'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@larksuite\\cli\\bin\\lark-cli.js',
+  )
+  assert.equal(
+    parseWindowsCmdWrapper(
+      'C:\\Users\\alice\\.pnpm-global\\bin\\lark-cli.cmd',
+      '"%dp0%\\..\\5\\node_modules\\@larksuite\\cli\\bin\\lark-cli.mjs" %*\r\n',
+      path.win32,
+    ),
+    'C:\\Users\\alice\\.pnpm-global\\5\\node_modules\\@larksuite\\cli\\bin\\lark-cli.mjs',
+  )
+
+  for (const [cmdPath, content] of [
+    ['C:\\Users\\alice\\AppData\\Roaming\\npm\\lark-cli.cmd', '"%dp0%\\..\\evil.js" %*'],
+    ['C:\\Users\\alice\\.pnpm-global\\bin\\lark-cli.cmd', '"%dp0%\\..\\..\\evil.js" %*'],
+    ['C:\\Users\\alice\\AppData\\Roaming\\npm\\lark-cli.cmd', '"%dp0%\\lark-cli.exe" %*'],
+    ['C:\\Users\\alice\\AppData\\Roaming\\npm\\lark-cli.cmd', '"%dp0%\\node_modules\\cli\\bin.js"'],
+    ['C:\\Users\\alice\\AppData\\Roaming\\npm\\lark-cli.cmd', '"%dp0%\\bad\u0000.js" %*'],
+    ['', '"%dp0%\\cli.js" %*'],
+  ]) {
+    assert.equal(parseWindowsCmdWrapper(cmdPath, content, path.win32), null, content)
+  }
+})
+
+test('runFeishuProcess safely resolves .cmd wrappers and launches process.execPath with shell: false', async t => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-cmd-test-'))
+  t.after(() => rm(tmpDir, { recursive: true, force: true }))
+  const entryDir = path.join(tmpDir, 'node_modules', 'cli')
+  await mkdir(entryDir, { recursive: true })
+  const entryJs = path.join(entryDir, 'entry.cjs')
+  await writeFile(entryJs, "process.stdout.write(JSON.stringify({ ok: true, argv: process.argv.slice(2) }))\n", 'utf8')
+  const cmdShim = path.join(tmpDir, 'lark-cli.cmd')
+  await writeFile(cmdShim, '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\cli\\entry.cjs" %*\r\n', 'utf8')
+
+  const observed = observeSpawn(t)
+  const output = await runFeishuProcess(cmdShim, ['--format', 'literal; $(SECRET)'])
+  assert.deepEqual(JSON.parse(output), { ok: true, argv: ['--format', 'literal; $(SECRET)'] })
+  assert.equal(observed.state.args[0], process.execPath)
+  assert.deepEqual(observed.state.args[1], [entryJs, '--format', 'literal; $(SECRET)'])
+  assert.equal(observed.state.args[2].shell, false)
+
+  const evilShim = path.join(tmpDir, 'evil.cmd')
+  await writeFile(evilShim, '"%dp0%\\..\\escape.js" %*\r\n', 'utf8')
+  const missingTargetShim = path.join(tmpDir, 'missing-target.cmd')
+  await writeFile(missingTargetShim, '"%dp0%\\node_modules\\cli\\missing.js" %*\r\n', 'utf8')
+  for (const bad of [evilShim, missingTargetShim, path.join(tmpDir, 'nonexistent.cmd')]) {
+    const res = await outcome(runFeishuProcess(bad, ['--version']))
+    assertSafeError(res.error, 'FEISHU_SPAWN_FAILED')
+  }
+})
+

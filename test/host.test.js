@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { IncomingMessage, ServerResponse, createServer, get as httpGet } from 'node:http'
 import { once } from 'node:events'
 import test from 'node:test'
-import { apply, Config, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
+import { apply, buildCliCandidates, Config, createCliResolver, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
 import { parseLink } from '../link-policy.js'
 
 const doc = 'https://team.feishu.cn/docx/ExampleDoc0001'
@@ -1157,3 +1158,143 @@ test('createMetadataLookup routes Feishu minutes via inspectDocument, caps infli
   assert.equal((await hold1).title, 'Held Doc')
   assert.equal((await hold2).title, 'Held Doc')
 })
+
+test('buildCliCandidates and createCliResolver probe cross-platform locations without caching misses', async () => {
+  const posixCandidates = buildCliCandidates({
+    platform: 'darwin',
+    homedir: '/Users/alice',
+    env: {
+      LARK_CLI_PATH: ' /custom/bin/lark-cli ',
+      VOLTA_HOME: '/Users/alice/.volta-custom',
+      PNPM_HOME: '/Users/alice/.pnpm-home',
+      PATH: '/usr/local/bin:/opt/extra/bin',
+    },
+  })
+  assert.equal(posixCandidates[0], '/custom/bin/lark-cli')
+  for (const expected of [
+    '/opt/homebrew/bin/lark-cli',
+    '/home/linuxbrew/.linuxbrew/bin/lark-cli',
+    '/usr/local/bin/lark-cli',
+    '/Users/alice/.local/bin/lark-cli',
+    '/Users/alice/.volta-custom/bin/lark-cli',
+    '/Users/alice/.pnpm-home/lark-cli',
+    '/Users/alice/.pnpm-global/bin/lark-cli',
+    '/opt/extra/bin/lark-cli',
+  ]) {
+    assert.ok(posixCandidates.includes(expected), expected)
+  }
+
+  const winCandidates = buildCliCandidates({
+    platform: 'win32',
+    homedir: 'C:\\Users\\alice',
+    env: {
+      LARK_CLI_PATH: 'C:\\tools\\lark-cli',
+      APPDATA: 'C:\\Users\\alice\\AppData\\Roaming',
+      LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local',
+      PNPM_HOME: 'C:\\pnpm',
+      PATH: 'C:\\Windows\\System32;D:\\cli',
+    },
+  })
+  for (const expected of [
+    'C:\\tools\\lark-cli',
+    'C:\\tools\\lark-cli.cmd',
+    'C:\\tools\\lark-cli.exe',
+    'C:\\Users\\alice\\AppData\\Roaming\\npm\\lark-cli.cmd',
+    'C:\\Users\\alice\\AppData\\Local\\pnpm\\lark-cli.cmd',
+    'C:\\pnpm\\lark-cli.cmd',
+    'C:\\Users\\alice\\.volta\\bin\\lark-cli.cmd',
+    'C:\\Users\\alice\\.local\\bin\\lark-cli.cmd',
+    'C:\\Users\\alice\\.pnpm-global\\bin\\lark-cli.cmd',
+    'D:\\cli\\lark-cli.exe',
+    'D:\\cli\\lark-cli.cmd',
+  ]) {
+    assert.ok(winCandidates.includes(expected), expected)
+  }
+
+  const available = new Set()
+  let probes = 0
+  const resolver = createCliResolver({
+    platform: 'linux',
+    homedir: '/home/alice',
+    env: {},
+    async probe(candidate) {
+      probes++
+      return available.has(candidate)
+    },
+  })
+  // Miss returns fallback 'lark-cli' without permanently caching failure.
+  assert.equal(await resolver.resolve(), 'lark-cli')
+  const probesAfterMiss = probes
+  assert.ok(probesAfterMiss > 0)
+
+  // Installing CLI later is picked up on subsequent resolve(), then cached.
+  available.add('/home/alice/.local/bin/lark-cli')
+  assert.equal(await resolver.resolve(), '/home/alice/.local/bin/lark-cli')
+  const probesAfterHit = probes
+  assert.ok(probesAfterHit > probesAfterMiss)
+  assert.equal(await resolver.resolve(), '/home/alice/.local/bin/lark-cli')
+  assert.equal(probes, probesAfterHit)
+
+  // Mismatched invalidate does not evict; matching invalidate triggers re-probe.
+  resolver.invalidate('/other/path')
+  assert.equal(await resolver.resolve(), '/home/alice/.local/bin/lark-cli')
+  assert.equal(probes, probesAfterHit)
+
+  available.delete('/home/alice/.local/bin/lark-cli')
+  available.add('/usr/local/bin/lark-cli')
+  resolver.invalidate('/home/alice/.local/bin/lark-cli')
+  assert.equal(await resolver.resolve(), '/usr/local/bin/lark-cli')
+  assert.ok(probes > probesAfterHit)
+})
+
+test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --lang and isolate wiki_space cache', async () => {
+  const spaceUrl = 'https://team.feishu.cn/wiki/space/7123456789012345678'
+  assert.deepEqual(feishuInspectCommand(spaceUrl, 'en').args, [
+    'wiki', 'spaces', 'get', '--space-id=7123456789012345678', '--lang', 'en', '--as', 'user', '--format', 'json',
+  ])
+  for (const fallbackLang of [undefined, 'zh', 'fr', '--evil', null]) {
+    assert.deepEqual(feishuInspectCommand(spaceUrl, fallbackLang).args, [
+      'wiki', 'spaces', 'get', '--space-id=7123456789012345678', '--lang', 'zh', '--as', 'user', '--format', 'json',
+    ], String(fallbackLang))
+  }
+
+  const seen = []
+  const lookup = createMetadataLookup({
+    async inspectDocument(url, _signal, options) {
+      seen.push({ url, lang: options.lang })
+      if (url === spaceUrl) return options.lang === 'en' ? 'English Space' : '中文空间'
+      return 'Shared Doc'
+    },
+  })
+  const handler = createHandler(makeCtx(owner), lookup)
+  const invokeLang = async (url, langParam) => {
+    const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, end(s) { this.body = s && JSON.parse(s) } }
+    const suffix = langParam === undefined ? '' : `&lang=${encodeURIComponent(langParam)}`
+    await handler({ url: `/feishu-link-preview?url=${encodeURIComponent(url)}${suffix}`, method: 'GET', headers: { 'x-dsh-inline-preview': '1' } }, res)
+    return res
+  }
+
+  assert.equal((await invokeLang(spaceUrl, 'zh')).body.title, '中文空间')
+  assert.equal((await invokeLang(spaceUrl, 'en')).body.title, 'English Space')
+  assert.equal((await invokeLang(spaceUrl, '--evil')).body.title, '中文空间')
+  assert.equal(seen.length, 2, 'zh and invalid lang share zh cache; en uses its own cache entry')
+  assert.deepEqual(seen, [
+    { url: spaceUrl, lang: 'zh' },
+    { url: spaceUrl, lang: 'en' },
+  ])
+
+  // Non-wiki_space docs keep a single language-agnostic cache entry.
+  assert.equal((await invokeLang(doc, 'zh')).body.title, 'Shared Doc')
+  assert.equal((await invokeLang(doc, 'en')).body.title, 'Shared Doc')
+  assert.equal(seen.length, 3)
+})
+
+test('package.json declares 0.5.1, engines.dsh <0.2.4-0, and excludes test/build artifacts from files', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.version, '0.5.1')
+  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
+  assert.equal(pkg.files.includes('build-client.js'), false)
+  assert.equal(pkg.files.includes('test/*.test.js'), false)
+  assert.equal(pkg.files.includes('client.js'), true)
+})
+

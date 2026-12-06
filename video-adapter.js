@@ -1,7 +1,8 @@
 // Pure video-page adapter. The caller must fetch only metadataUrl using a public,
 // exact-URL-pinned transport without redirects, cookies, or other credentials.
 const MAX_URL = 16384 // UTF-16 code units, including ignored query and fragment
-const MAX_TITLE = 200 // UTF-16 code units, before and after normalization
+const MAX_RAW_TITLE = 1000 // UTF-16 code units before sanitization
+const MAX_TITLE = 200 // UTF-16 code units after normalization and safe truncation
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/
 const BILIBILI_ID = /^BV[A-Za-z0-9]{10}$/
 const BILIBILI_AV = /^av([1-9]\d{0,11})$/
@@ -138,9 +139,11 @@ function youtubeThumbnail(value, id) {
 }
 
 function cleanTitle(value) {
-  if (typeof value !== 'string' || !value || value.length > MAX_TITLE) return null
+  if (typeof value !== 'string' || !value || value.length > MAX_RAW_TITLE) return null
   const title = value.replace(UNSAFE_TITLE, '').replace(/\s+/gu, ' ').trim()
-  return title && title.length <= MAX_TITLE ? title : null
+  if (!title) return null
+  if (title.length <= MAX_TITLE) return title
+  return title.slice(0, MAX_TITLE - 1).replace(/[\ud800-\udbff]$/, '').trimEnd() + '…'
 }
 
 /** Return a normalized plain-text title only from matching official JSON, or null. */

@@ -146,3 +146,148 @@ test('paste remains registered if configForms is absent or its namespace is unse
     assert.equal(env.subscribers.size, 0)
   }
 })
+
+test('mixed/lang locales exist, DNS toggle clears client titleCache without extra form subscribers, and wiki_space cache isolates lang', async () => {
+  const effectCleanups = [], fetchedUrls = []
+  let langMode = 'zh', fetchCount = 0
+  const fakeElement = Object.assign(new EventTarget(), {
+    isConnected: true,
+    isContentEditable: true,
+    ownerDocument: null,
+    contains: el => el === fakeElement,
+    closest(sel) {
+      if (sel === '[data-composer-card]') return fakeCard
+      if (sel === '[data-composer-input][contenteditable="true"]') return fakeElement
+      return null
+    },
+  })
+  fakeElement.ownerDocument = { activeElement: fakeElement }
+  const cardListeners = new Map()
+  const fakeCard = {
+    ownerDocument: { defaultView: new EventTarget() },
+    addEventListener(type, fn) {
+      if (!cardListeners.has(type)) cardListeners.set(type, new Set())
+      cardListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) { cardListeners.get(type)?.delete(fn) },
+    dispatchPaste(event) {
+      for (const fn of [...(cardListeners.get('paste') ?? [])]) fn(event)
+    },
+  }
+  const marker = { current: { closest: sel => sel === '[data-composer-card]' ? fakeCard : null } }
+  const React = {
+    createElement: (type, props) => ({ type, props }),
+    useRef: () => marker,
+    useEffect: fn => { effectCleanups.push(fn()) },
+  }
+  let plugin
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(client, {
+    window: { __ModuleLoader__: { load(mod) { plugin = mod.factory(() => React) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    async fetch(url) {
+      fetchCount++
+      fetchedUrls.push(url)
+      const isEn = url.includes('lang=en')
+      return { ok: true, async json() { return { ok: true, title: `${isEn ? 'EN' : 'ZH'} Title #${fetchCount}` } } }
+    },
+  })
+
+  const env = makeContext()
+  const baseGet = env.ctx.get.bind(env.ctx)
+  let draftRev = 1, text = ''
+  const sessionCtx = {
+    bail(_origin, _event, { span, reference }) {
+      if (span.draftRev !== draftRev) return false
+      text = text.slice(0, span.start) + '\ufffc ' + text.slice(span.end)
+      draftRev++
+      return reference.label !== undefined
+    },
+  }
+  const binding = { ctx: sessionCtx }
+  env.ctx.get = name => {
+    if (name === 'sessions') return { binding: () => binding }
+    if (name === 'conversation') {
+      return { input: { for: () => ({ state: { getSnapshot: () => ({ phase: 'plain' }) }, notify() {} }) } }
+    }
+    return baseGet(name)
+  }
+  env.ctx.locale = {
+    register: (name, entries) => { env.dictionaries.set(name, entries); return () => {} },
+    bind: ns => key => env.dictionaries.get(ns)?.[langMode]?.[key] ?? key,
+  }
+
+  plugin.apply(env.ctx)
+  assert.equal(env.subscribers.size, 1, 'must subscribe to store rather than duplicating form subscriptions')
+
+  const pasteDict = env.dictionaries.get('feishuLinkPreview')
+  for (const locale of ['zh', 'en']) {
+    assert.equal(pasteDict[locale].lang, locale)
+    assert.ok(typeof pasteDict[locale].mixed === 'string' && pasteDict[locale].mixed.length > 0)
+  }
+
+  const overlay = env.registrations.find(item => item.descriptor.name === 'conversation.input.overlay')
+  const inputActions = {
+    captureInsertion: () => ({ start: text.length, end: text.length, draftRev }),
+    insertText(value, at) {
+      if (at.draftRev !== draftRev) return false
+      text = text.slice(0, at.start) + value + text.slice(at.end)
+      draftRev++
+      return true
+    },
+  }
+  overlay.component({ sessionId: 's1', inputActions })
+
+  const pasteUrl = async rawUrl => {
+    text = ''
+    draftRev = 1
+    let prevented = false
+    const event = {
+      type: 'paste',
+      target: fakeElement,
+      cancelable: true,
+      get defaultPrevented() { return prevented },
+      clipboardData: { files: [], getData: () => rawUrl },
+      preventDefault() { prevented = true },
+      stopPropagation() {},
+    }
+    fakeCard.dispatchPaste(event)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+
+  // First paste fetches; second paste hits titleCache (0 new fetches).
+  await pasteUrl('https://example.com/page')
+  assert.equal(fetchCount, 1)
+  await pasteUrl('https://example.com/page')
+  assert.equal(fetchCount, 1)
+
+  // Toggling cloudflareDnsFallback clears client titleCache -> next paste fetches again.
+  const bundle = env.registrations.find(item => item.descriptor.name === 'plugins.bundle.config')
+  const words = env.dictionaries.get('linkPreviewDnsConfig')
+  const store = bundle.component({ view: 'page', t: key => words.en[key] }).props.store
+  const before = store.getSnapshot()
+  assert.equal(store.set(false, before.host, before.state.draft), true)
+  await new Promise(resolve => setImmediate(resolve))
+  await pasteUrl('https://example.com/page')
+  assert.equal(fetchCount, 2)
+
+  // wiki_space separates zh and en cache keys.
+  const spaceUrl = 'https://team.feishu.cn/wiki/space/7123456789012345678'
+  await pasteUrl(spaceUrl)
+  assert.equal(fetchCount, 3)
+  assert.ok(fetchedUrls.at(-1).endsWith('&lang=zh'))
+  await pasteUrl(spaceUrl)
+  assert.equal(fetchCount, 3)
+  langMode = 'en'
+  await pasteUrl(spaceUrl)
+  assert.equal(fetchCount, 4)
+  assert.ok(fetchedUrls.at(-1).endsWith('&lang=en'))
+
+  for (const cleanup of effectCleanups.reverse()) cleanup?.()
+  for (const dispose of env.effects.reverse()) dispose()
+})
+

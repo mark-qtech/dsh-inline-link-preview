@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process'
+import { readFile, stat } from 'node:fs/promises'
+import path from 'node:path'
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+const MAX_CMD_WRAPPER_BYTES = 16 * 1024
 
 function processError(code) {
   // Do not include command, arguments, output, AbortSignal.reason or OS error details.
@@ -10,12 +13,40 @@ function processError(code) {
   return error
 }
 
-// The lark-cli Node wrapper synchronously waits for its native child. Killing that
-// wrapper can orphan the native process, so cancellation and deadlines invalidate
-// output but intentionally do not terminate it. The caller must keep its physical
-// slot occupied until this promise settles, and separately release subscribers.
-// The caller supplies its deadline through signal; this helper has no timer.
-export function runFeishuProcess(command, args, { signal } = {}) {
+export function parseWindowsCmdWrapper(cmdPath, content, pathMod = path) {
+  if (typeof cmdPath !== 'string' || !cmdPath || cmdPath.includes('\0') ||
+      typeof content !== 'string' || !content || content.includes('\0')) return null
+  const match = /"%(?:~dp0|dp0%)[/\\]([^"%*\r\n\0]+?\.(?:c|m)?js)"\s+%\*/i.exec(content)
+  if (!match || /[\u0000-\u001f\u007f]/.test(match[1])) return null
+  const normalizedRel = pathMod === path.win32 ? match[1].replace(/\//g, '\\') : match[1].replace(/\\/g, '/')
+  const cmdDir = pathMod.dirname(pathMod.resolve(cmdPath))
+  const entryPath = pathMod.resolve(cmdDir, normalizedRel)
+  const parentDir = pathMod.dirname(cmdDir)
+  const allowedRoot = pathMod.basename(cmdDir).toLowerCase() === 'bin' && parentDir !== pathMod.dirname(parentDir)
+    ? parentDir
+    : cmdDir
+  const rel = pathMod.relative(allowedRoot, entryPath)
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${pathMod.sep}`) || pathMod.isAbsolute(rel)) return null
+  return entryPath
+}
+
+export async function resolveWindowsCmdScript(cmdPath) {
+  let entryPath
+  try {
+    const info = await stat(cmdPath)
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_CMD_WRAPPER_BYTES) throw processError('FEISHU_SPAWN_FAILED')
+    const content = await readFile(cmdPath, 'utf8')
+    entryPath = parseWindowsCmdWrapper(cmdPath, content)
+    if (!entryPath) throw processError('FEISHU_SPAWN_FAILED')
+    const targetInfo = await stat(entryPath)
+    if (!targetInfo.isFile()) throw processError('FEISHU_SPAWN_FAILED')
+  } catch {
+    throw processError('FEISHU_SPAWN_FAILED')
+  }
+  return entryPath
+}
+
+function spawnFeishuChild(command, args, { signal } = {}) {
   if (signal?.aborted) return Promise.reject(processError('ABORT_ERR'))
 
   return new Promise((resolve, reject) => {
@@ -62,4 +93,29 @@ export function runFeishuProcess(command, args, { signal } = {}) {
       resolve(Buffer.concat(stdout).toString('utf8'))
     })
   })
+}
+
+// The lark-cli Node wrapper synchronously waits for its native child. Killing that
+// wrapper can orphan the native process, so cancellation and deadlines invalidate
+// output but intentionally do not terminate it. The caller must keep its physical
+// slot occupied until this promise settles, and separately release subscribers.
+// The caller supplies its deadline through signal; this helper has no timer.
+export function runFeishuProcess(command, args, { signal } = {}) {
+  if (signal?.aborted) return Promise.reject(processError('ABORT_ERR'))
+  if (typeof command !== 'string' || !command || command.includes('\0')) {
+    return Promise.reject(processError('FEISHU_SPAWN_FAILED'))
+  }
+  if (/\.cmd$/i.test(command)) {
+    return (async () => {
+      let entryScript
+      try {
+        entryScript = await resolveWindowsCmdScript(command)
+      } catch {
+        throw processError(signal?.aborted ? 'ABORT_ERR' : 'FEISHU_SPAWN_FAILED')
+      }
+      if (signal?.aborted) throw processError('ABORT_ERR')
+      return await spawnFeishuChild(process.execPath, [entryScript, ...args], { signal })
+    })()
+  }
+  return spawnFeishuChild(command, args, { signal })
 }
