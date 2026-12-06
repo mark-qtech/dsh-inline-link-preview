@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { IncomingMessage, ServerResponse, createServer, get as httpGet } from 'node:http'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import test from 'node:test'
-import { apply, buildCliCandidates, Config, createCacheClearHandler, createCliResolver, createDiagnosticsHandler, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
+import { apply, buildCliCandidates, Config, createBatchHandler, createCacheClearHandler, createCliResolver, createDiagnosticsHandler, createHandler, createMetadataLookup, feishuInspectCommand, parseLooseJson } from '../index.js'
 import { parseLink } from '../link-policy.js'
 
 const doc = 'https://team.feishu.cn/docx/ExampleDoc0001'
@@ -1289,9 +1289,9 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.7.2, engines.dsh <0.2.4-0, and includes M3 modular runtime files and showcase assets', () => {
+test('package.json declares 0.7.3, engines.dsh <0.2.4-0, and includes M3 modular runtime files and showcase assets', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.7.2')
+  assert.equal(pkg.version, '0.7.3')
   assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
@@ -1499,6 +1499,7 @@ test('apply registers diagnostics, cache-clear, and lookup routes, enforces poli
   apply(ctx, cfg)
   assert.ok(routes.has('/feishu-link-preview/diagnostics'))
   assert.ok(routes.has('/feishu-link-preview/cache/clear'))
+  assert.ok(routes.has('/feishu-link-preview/batch'))
   assert.ok(routes.has('/feishu-link-preview'))
 
   const callRoute = async (path, method = 'GET') => {
@@ -1575,6 +1576,151 @@ test('createDiagnosticsHandler and createMetadataLookup support explicit proxyUr
     if (prevHttpLower !== undefined) process.env.http_proxy = prevHttpLower
   }
 })
+
+test('createBatchHandler enforces auth/method/body bounds, streams out-of-order NDJSON lines, and aborts on disconnect', async () => {
+  const slowGate = Promise.withResolvers()
+  const abortedSignals = []
+  let lookupCount = 0
+  const lookup = createMetadataLookup({
+    async readHtml(url, { signal }) {
+      lookupCount++
+      signal.addEventListener('abort', () => abortedSignals.push(url), { once: true })
+      if (url.endsWith('/slow')) await slowGate.promise
+      return { url, html: `<title>Title:${url.split('/').at(-1)}</title>`, contentType: 'text/html' }
+    },
+  })
+
+  const makeMockRes = () => {
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 0,
+      headers: {},
+      chunks: [],
+      ended: false,
+      writableFinished: false,
+      destroyed: false,
+      setHeader(k, v) { this.headers[k] = v },
+      flushHeaders() {},
+      write(chunk) { this.chunks.push(chunk) },
+      end(s) {
+        if (s) this.chunks.push(s)
+        this.ended = true
+        this.writableFinished = true
+        this.body = s && (() => { try { return JSON.parse(s) } catch { return s } })()
+      },
+    })
+    return res
+  }
+
+  // Auth, method, header, and invalid-body checks.
+  const visitorHandler = createBatchHandler(makeCtx({ peer: { principal: { kind: 'visitor' } } }), lookup)
+  const r403Visitor = makeMockRes()
+  await visitorHandler({ method: 'POST', headers: { 'x-dsh-inline-preview': '1' }, body: '{"urls":["https://example.com/a"]}' }, r403Visitor)
+  assert.equal(r403Visitor.statusCode, 403)
+
+  const handler = createBatchHandler(makeCtx(owner), lookup)
+  const r405 = makeMockRes()
+  await handler({ method: 'GET', headers: { 'x-dsh-inline-preview': '1' } }, r405)
+  assert.equal(r405.statusCode, 405)
+  assert.equal(r405.headers.allow, 'POST')
+
+  const r403Hdr = makeMockRes()
+  await handler({ method: 'POST', headers: {}, body: '{"urls":["https://example.com/a"]}' }, r403Hdr)
+  assert.equal(r403Hdr.statusCode, 403)
+
+  for (const badBody of ['{', '{"urls":[]}', '{"urls":[123]}', JSON.stringify({ urls: Array.from({ length: 31 }, (_, i) => `https://example.com/${i}`) }), '{"urls":["https://example.com/' + 'a'.repeat(33 * 1024) + '"]}']) {
+    const r400 = makeMockRes()
+    await handler({ method: 'POST', headers: { 'x-dsh-inline-preview': '1' }, body: badBody }, r400)
+    assert.equal(r400.statusCode, 400, badBody.slice(0, 32))
+  }
+
+  // Out-of-order streaming flush: fast, duplicate, and invalid URLs write BEFORE gated slow item resolves!
+  const streamRes = makeMockRes()
+  const pending = handler({
+    method: 'POST',
+    headers: { 'x-dsh-inline-preview': '1' },
+    body: JSON.stringify({
+      urls: [
+        'https://example.com/slow',
+        'https://example.com/fast',
+        'http://127.0.0.1/private',
+        'https://example.com/fast',
+      ],
+    }),
+  }, streamRes)
+
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(streamRes.statusCode, 200)
+  assert.equal(streamRes.headers['content-type'], 'application/x-ndjson; charset=utf-8')
+  assert.equal(streamRes.headers['x-content-type-options'], 'nosniff')
+
+  const earlyLines = streamRes.chunks.join('').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(streamRes.ended, false)
+  assert.ok(earlyLines.some(l => l.url === 'http://127.0.0.1/private' && l.ok === false && l.error === 'invalid-url'))
+  assert.ok(earlyLines.some(l => l.url === 'https://example.com/fast' && l.ok === true && l.title === 'Title:fast'))
+  assert.equal(earlyLines.some(l => l.url === 'https://example.com/slow'), false)
+
+  slowGate.resolve()
+  await pending
+  assert.equal(streamRes.ended, true)
+  const allLines = streamRes.chunks.join('').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(allLines.length, 3, 'duplicate URL must be deduplicated cleanly')
+  assert.ok(allLines.some(l => l.url === 'https://example.com/slow' && l.ok === true && l.title === 'Title:slow'))
+  assert.equal(lookupCount, 2)
+
+  // Host-cached URL placed after 6 slow public tasks flushes immediately via metadataFor.peek().
+  const gate6 = Promise.withResolvers()
+  const peekLookup = createMetadataLookup({
+    async readHtml(url) {
+      if (url.includes('/slow-')) await gate6.promise
+      return { url, html: '<title>Warm Cached</title>', contentType: 'text/html' }
+    },
+  })
+  assert.equal((await peekLookup(parseLink('https://example.com/warm'))).title, 'Warm Cached')
+  const peekHandler = createBatchHandler(makeCtx(owner), peekLookup)
+  const peekRes = makeMockRes()
+  const peekPending = peekHandler({
+    method: 'POST',
+    headers: { 'x-dsh-inline-preview': '1' },
+    body: JSON.stringify({
+      urls: [
+        ...Array.from({ length: 6 }, (_, i) => `https://example.com/slow-${i}`),
+        'https://example.com/warm',
+      ],
+    }),
+  }, peekRes)
+  await new Promise(setImmediate)
+  assert.equal(peekRes.ended, false)
+  const peekEarly = peekRes.chunks.join('').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+  assert.deepEqual(JSON.parse(JSON.stringify(peekEarly)), [{ url: 'https://example.com/warm', ok: true, kind: 'web', title: 'Warm Cached' }])
+  gate6.resolve()
+  await peekPending
+  assert.equal(peekRes.ended, true)
+
+  // Disconnect abort cancels pending metadata lookup cleanly.
+  const hangRes = makeMockRes()
+  const stuckGate = Promise.withResolvers()
+  const abortLookup = createMetadataLookup({
+    async readHtml(url, { signal }) {
+      signal.addEventListener('abort', () => abortedSignals.push(url), { once: true })
+      await stuckGate.promise
+      return { url, html: '<title>Never</title>', contentType: 'text/html' }
+    },
+  })
+  const abortHandler = createBatchHandler(makeCtx(owner), abortLookup)
+  const abortPending = abortHandler({
+    method: 'POST',
+    headers: { 'x-dsh-inline-preview': '1' },
+    body: JSON.stringify({ urls: ['https://example.com/hang'] }),
+  }, hangRes)
+  await new Promise(setImmediate)
+  hangRes.destroyed = true
+  hangRes.emit('close')
+  await abortPending
+  assert.ok(abortedSignals.includes('https://example.com/hang'))
+  stuckGate.resolve()
+})
+
 
 
 

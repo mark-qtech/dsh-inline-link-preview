@@ -9,6 +9,7 @@ export const MAX_DNS_RESPONSE = 16 * 1024
 export const MAX_WIRE = 512 * 1024 // HTTP bytes across all hops, including headers and chunk framing
 export const MAX_IP_TRIES = 2
 export const PER_IP_CONNECT_MS = 2_000
+export const HAPPY_EYEBALLS_DELAY_MS = 250
 export const PRIMARY_SNIFF_BYTES = 1024
 export const EXTENDED_SNIFF_BYTES = 4096
 export const MAX_DNS_CACHE_ENTRIES = 256
@@ -17,6 +18,7 @@ export const TARGET_H2_IDLE_MS = 45_000
 export const MIN_DNS_TTL_MS = 5_000
 export const DEFAULT_DNS_TTL_MS = 30_000
 export const MAX_DNS_TTL_MS = 60_000
+export const SYS_DNS_TTL_MS = 10_000
 export const USER_AGENT = 'dsh-inline-link-preview/0.5 (+https://github.com/mark-qtech/dsh-inline-link-preview)'
 export const TARGET_ACCEPT_ENCODING = 'gzip, deflate, br'
 export const REDIRECT = new Set([301, 302, 303, 307, 308])
@@ -102,5 +104,13 @@ export function validateFamilies(v4, v6) {
         denied.check(ip, family === 4 ? 'ipv4' : 'ipv6')) throw unavailable()
     }
   }
-  return [...v4, ...v6]
+  if (!v4.length) return [...v6]
+  if (!v6.length) return [...v4]
+  const interleaved = []
+  const max = Math.max(v4.length, v6.length)
+  for (let i = 0; i < max; i++) {
+    if (i < v4.length) interleaved.push(v4[i])
+    if (i < v6.length) interleaved.push(v6[i])
+  }
+  return interleaved
 }

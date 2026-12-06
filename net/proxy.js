@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import net from 'node:net'
 import tls from 'node:tls'
-import { createTargetH2Entry, H2TransportError, openH2Stream, openPage, touchLru, trackClose } from './http-pool.js'
+import { createTargetH2Entry, dialSharedAlpnTls, H2TransportError, openH2Stream, openPage, touchLru, trackClose } from './http-pool.js'
 import { isPublicPageUrl, MAX_TARGET_H2_SESSIONS, unavailable } from './ssrf.js'
 
 const MAX_PROXY_HEADER_BYTES = 8 * 1024
@@ -274,7 +274,7 @@ function upgradeTunnelTls(tunnelSocket, servername, signal, track) {
 }
 
 export async function connectViaLoopbackProxy({ proxy, url, signal, budget, track, accept, cacheState }) {
-  if (!isPublicPageUrl(url) || !proxy || proxy.status !== 'ok') throw unavailable()
+  if (!isPublicPageUrl(url) || !proxy || proxy.status !== 'ok' || !budget || budget.left <= 0) throw unavailable()
   if (url.protocol === 'https:' && cacheState) {
     const h2Key = `proxy:${proxy.connectHost}:${proxy.port}|${url.hostname}`
     const existing = cacheState.targetH2Sessions.get(h2Key)
@@ -293,9 +293,35 @@ export async function connectViaLoopbackProxy({ proxy, url, signal, budget, trac
     }
   }
 
-  const tunnelSocket = await openConnectTunnel(proxy, url, signal, budget, track)
   if (url.protocol === 'https:') {
-    const tlsSocket = await upgradeTunnelTls(tunnelSocket, url.hostname, signal, track)
+    let tlsSocket
+    if (cacheState) {
+      const h2Key = `proxy:${proxy.connectHost}:${proxy.port}|${url.hostname}`
+      const dialFn = async (dialSignal, dialTrack) => {
+        const tunnelSocket = await openConnectTunnel(proxy, url, dialSignal, budget, dialTrack)
+        return await upgradeTunnelTls(tunnelSocket, url.hostname, dialSignal, dialTrack)
+      }
+      let dialed = await dialSharedAlpnTls(cacheState, h2Key, url, dialFn, signal, track)
+      if (dialed.kind === 'retry-own') {
+        dialed = { kind: 'socket', socket: await dialFn(signal, track) }
+      }
+      if (dialed.kind === 'h2') {
+        const entry = dialed.entry
+        try {
+          return await openH2Stream(cacheState, h2Key, entry, url, signal, budget, track, accept)
+        } catch (error) {
+          if (signal.aborted && cacheState.targetH2Sessions.get(h2Key) === entry && entry.active === 0) {
+            cacheState.targetH2Sessions.delete(h2Key)
+            try { entry.session.close() } catch {}
+          }
+          throw error
+        }
+      }
+      tlsSocket = dialed.socket
+    } else {
+      const tunnelSocket = await openConnectTunnel(proxy, url, signal, budget, track)
+      tlsSocket = await upgradeTunnelTls(tunnelSocket, url.hostname, signal, track)
+    }
     if (signal.aborted || tlsSocket.destroyed) {
       trackClose(tlsSocket, track)
       try { tlsSocket.destroy() } catch {}
@@ -315,6 +341,7 @@ export async function connectViaLoopbackProxy({ proxy, url, signal, budget, trac
     }
   }
 
+  const tunnelSocket = await openConnectTunnel(proxy, url, signal, budget, track)
   try {
     return await openPage(url, proxy.connectHost, signal, budget, track, accept, true, tunnelSocket)
   } catch (error) {

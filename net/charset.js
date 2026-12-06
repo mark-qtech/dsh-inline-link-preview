@@ -235,6 +235,7 @@ export function decodeBodyStream(res, limit, allowCompressed = true) {
 }
 
 const HEAD_END_RE = /<\/head[\t\n\f\r >]/i
+const TITLE_EVIDENCE_RE = /<\/title[\t\n\f\r >]|["'](?:og|twitter):title["']/i
 const MIN_HEAD_CUTOFF_BYTES = 32 * 1024
 
 export async function htmlPrefix(res, mime, stopAfterHead = false) {
@@ -242,6 +243,7 @@ export async function htmlPrefix(res, mime, stopAfterHead = false) {
   let size = 0
   let truncated = false
   let seenHeadEnd = false
+  let seenTitleEvidence = false
   const decoded = decodeBodyStream(res, MAX_PREFIX, true)
   try {
     for await (const chunk of decoded.stream) {
@@ -252,13 +254,17 @@ export async function htmlPrefix(res, mime, stopAfterHead = false) {
         truncated = true
         break
       }
-      if (stopAfterHead && !seenHeadEnd) {
-        const scanFrom = Math.max(0, prevSize - 8)
-        if (HEAD_END_RE.test(prefix.toString('latin1', scanFrom, size))) seenHeadEnd = true
-      }
-      if (stopAfterHead && seenHeadEnd && size >= MIN_HEAD_CUTOFF_BYTES) {
-        truncated = true
-        break
+      if (stopAfterHead) {
+        if (!seenTitleEvidence || !seenHeadEnd) {
+          const scanFrom = Math.max(0, prevSize - 32)
+          const windowText = prefix.toString('latin1', scanFrom, size)
+          if (!seenTitleEvidence && TITLE_EVIDENCE_RE.test(windowText)) seenTitleEvidence = true
+          if (!seenHeadEnd && HEAD_END_RE.test(windowText)) seenHeadEnd = true
+        }
+        if (seenHeadEnd && (seenTitleEvidence || size >= MIN_HEAD_CUTOFF_BYTES)) {
+          truncated = true
+          break
+        }
       }
     }
   } finally {

@@ -742,5 +742,153 @@ test('parseLink strips known tracking parameters by default and respects stripTr
   assert.ok(plugin.parseLink('https://not-intranet.org/doc', { ignoredDomains: 'intranet.org' }))
 })
 
+test('pasteBatch coalesces caret restore cleanly on cached batch without per-chip caret jumps', async () => {
+  // Space-separated cached batch: 1 initial paste insertText + 0 caret jumps (cursor already lands at pasteEnd)!
+  const urlsSpace = 'https://example.com/1 https://example.com/2 https://example.com/3'
+  const a = actionsFor('', 0)
+  let insertCallsA = 0
+  const origInsertA = a.api.actions.insertText
+  a.api.actions.insertText = (val, at) => { insertCallsA++; return origInsertA(val, at) }
+  a.api.cachedTitle = u => `Title:${u.slice(-1)}`
+  assert.equal(await plugin.pasteLink(urlsSpace, a.api, signal()), true)
+  assert.equal(insertCallsA, 1)
+  assert.equal(a.s.chips.length, 3)
+  assert.equal(a.s.start, a.s.text.length)
+
+  // Newline-terminated 4-link cached batch: 1 paste + 4 space strips + 1 final restoreCaret (6 total instead of 9).
+  const urlsNl = 'https://example.com/a\nhttps://example.com/b\nhttps://example.com/c\nhttps://example.com/d\n'
+  const b = actionsFor('', 0)
+  let insertCallsB = 0
+  const origInsertB = b.api.actions.insertText
+  b.api.actions.insertText = (val, at) => { insertCallsB++; return origInsertB(val, at) }
+  b.api.cachedTitle = u => `Title:${u.slice(-1)}`
+  assert.equal(await plugin.pasteLink(urlsNl, b.api, signal()), true)
+  assert.equal(insertCallsB, 6)
+  assert.equal(b.s.chips.length, 4)
+  assert.equal(b.s.text, '\ufffc\n\ufffc\n\ufffc\n\ufffc\n')
+  assert.equal(b.s.start, b.s.text.length)
+})
+
+test('pasteBatch coalesces rapid async completions into one requestAnimationFrame frame and single onProgress', async () => {
+  let rafQueue = []
+  let nextRafId = 1
+  const timers = []
+  let loadedRaf
+  const clientCode = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(clientCode, {
+    window: {
+      __ModuleLoader__: { load(mod) { loadedRaf = mod.factory(() => ({})) } },
+      requestAnimationFrame(cb) { const id = nextRafId++; rafQueue.push({ id, cb }); return id },
+      cancelAnimationFrame(id) { rafQueue = rafQueue.filter(item => item.id !== id) },
+    },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout(fn, ms) { const t = { fn, ms, cleared: false, unref() {} }; timers.push(t); return t },
+    clearTimeout(t) { if (t) t.cleared = true },
+  })
+
+  const { s, api } = actionsFor('', 0)
+  let insertCalls = 0
+  const origInsert = api.actions.insertText
+  api.actions.insertText = (val, at) => { insertCalls++; return origInsert(val, at) }
+  const progressEvents = []
+  api.onProgress = info => progressEvents.push(info)
+  const resolvers = new Map([1, 2, 3].map(n => [`https://example.com/${n}`, Promise.withResolvers()]))
+  api.readTitle = url => resolvers.get(url).promise
+
+  const pending = loadedRaf.pasteLink('https://example.com/1\nhttps://example.com/2\nhttps://example.com/3\n', api, signal())
+  await Promise.resolve()
+  assert.equal(insertCalls, 1) // initial paste only
+  timers.find(t => t.ms === 250).fn()
+  assert.equal(progressEvents.length, 1)
+
+  resolvers.get('https://example.com/1').resolve('First')
+  resolvers.get('https://example.com/2').resolve('Second')
+  await new Promise(setImmediate)
+  // Queued into 1 animation frame — neither bail nor final restoreCaret nor extra onProgress has fired yet.
+  assert.equal(s.chips.length, 0)
+  assert.equal(rafQueue.length, 1)
+  assert.equal(progressEvents.length, 1)
+
+  // Flush the single animation frame -> replaces items 1 & 2 together with 1 restoreCaret and 1 onProgress!
+  const frame = rafQueue.shift()
+  frame.cb()
+  assert.equal(s.chips.length, 2)
+  assert.equal(insertCalls, 4)
+  assert.equal(progressEvents.length, 2)
+  assert.deepEqual({ ...progressEvents[1] }, { phase: 'loading', done: 2, total: 3 })
+
+  resolvers.get('https://example.com/3').resolve('Third')
+  assert.equal(await pending, true)
+  assert.equal(s.chips.length, 3)
+  assert.equal(s.text, '\ufffc\n\ufffc\n\ufffc\n')
+  assert.equal(s.start, s.text.length)
+})
+
+test('readTitlesStream streams NDJSON chunks progressively and pasteBatch uses readTitleBatch with fallback', async () => {
+  const encoder = new TextEncoder()
+  const chunks = [
+    encoder.encode('{"url":"https://example.com/a","ok":true,"title":"Streamed A","kind":"web"}\n'),
+    encoder.encode('{"url":"https://example.com/b","ok":false,"error":"unavailable"}\n'),
+  ]
+  const deliveredBatches = []
+  let loadedStream
+  const clientCode = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(clientCode, {
+    window: { __ModuleLoader__: { load(mod) { loadedStream = mod.factory(() => ({})) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    TextDecoder,
+    setTimeout,
+    clearTimeout,
+    async fetch(url, init) {
+      assert.equal(url, '/feishu-link-preview/batch')
+      assert.equal(init.method, 'POST')
+      assert.equal(init.headers['x-dsh-inline-preview'], '1')
+      let idx = 0
+      return {
+        ok: true,
+        headers: { get: name => name.toLowerCase() === 'content-type' ? 'application/x-ndjson; charset=utf-8' : null },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (idx < chunks.length) return { value: chunks[idx++], done: false }
+                return { value: undefined, done: true }
+              },
+              async cancel() {},
+            }
+          },
+        },
+      }
+    },
+  })
+
+  const streamedOk = await loadedStream.readTitlesStream(
+    ['https://example.com/a', 'https://example.com/b'],
+    batch => deliveredBatches.push(batch),
+    signal(),
+    'zh',
+  )
+  assert.equal(streamedOk, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(deliveredBatches)), [
+    [{ url: 'https://example.com/a', title: 'Streamed A', kind: 'web' }],
+    [{ url: 'https://example.com/b', title: '' }],
+  ])
+
+  // Non-NDJSON response falls back cleanly in pasteBatch to per-link readTitle.
+  const { s, api } = actionsFor('', 0)
+  let batchAttempted = 0
+  api.readTitleBatch = async () => { batchAttempted++; return false }
+  const ok = await loadedStream.pasteLink('https://example.com/x\nhttps://example.com/y', api, signal())
+  assert.equal(ok, true)
+  assert.equal(batchAttempted, 1)
+  assert.deepEqual(s.requests, ['https://example.com/x', 'https://example.com/y'])
+  assert.equal(s.chips.length, 2)
+})
+
+
 
 

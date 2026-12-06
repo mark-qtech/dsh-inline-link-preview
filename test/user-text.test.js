@@ -243,3 +243,23 @@ test('createLazyPreviewQueue enforces max concurrency <= 3, deduplicates URLs, a
   assert.equal(queue.enqueue('https://example.com/item/5'), false)
   queue.dispose()
 })
+
+test('createTitleStore.setMany writes batch entries and notifies subscribers once', () => {
+  const titleStore = createTitleStore()
+  let notifyCount = 0
+  const unsub = titleStore.subscribe(() => { notifyCount++ })
+  titleStore.setMany([
+    { key: 'https://example.com/1', title: 'One', kind: 'web' },
+    { key: 'https://example.com/2', title: 'Two', kind: 'github' },
+    { key: '', title: 'Ignored', kind: 'web' },
+    { key: 'https://example.com/3', title: '', kind: 'web' },
+  ])
+  assert.equal(notifyCount, 1)
+  assert.equal(titleStore.get('https://example.com/1'), 'One')
+  assert.equal(titleStore.get('https://example.com/2'), 'Two')
+  assert.equal(titleStore.get('https://example.com/3'), '')
+  titleStore.setMany([])
+  assert.equal(notifyCount, 1)
+  unsub()
+})
+

@@ -2,7 +2,7 @@
 
 **贴进聊天框的长串网址，自动变成一眼能认出来的「平台图标 + 标题」**——粘贴瞬间完成，**复制出来、发给 AI 的仍然是原网址**，绝不乱抓网页全文塞进上下文消耗 Token。
 
-> 当前版本：**`0.7.2`** · 兼容 DeepSeek Harness `>=0.2.2-rc.5 <0.2.4-0`（仅用于 **DeepSeek Harness** 桌面端/Web 端，不是官网浏览器插件）
+> 当前版本：**`0.7.3`** · 兼容 DeepSeek Harness `>=0.2.2-rc.5 <0.2.4-0`（仅用于 **DeepSeek Harness** 桌面端/Web 端，不是官网浏览器插件）
 
 ![粘贴即预览效果示意](./assets/inline-preview-flow.png)
 
@@ -44,7 +44,7 @@
   ```
 - **离线压缩包试装**（可从 [GitHub Releases](https://github.com/mark-qtech/dsh-inline-link-preview/releases) 下载 `.tgz`）：
   ```sh
-  dsh plugin --profile link-preview-test add "$PWD/dsh-inline-link-preview-0.7.2.tgz"
+  dsh plugin --profile link-preview-test add "$PWD/dsh-inline-link-preview-0.7.3.tgz"
   ```
 
 安装完成后刷新 DeepSeek Harness 窗口，在输入框随意粘贴一条链接即可看到效果。

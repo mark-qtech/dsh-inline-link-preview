@@ -4,6 +4,7 @@ import https from 'node:https'
 import { Transform } from 'node:stream'
 import tls from 'node:tls'
 import {
+  HAPPY_EYEBALLS_DELAY_MS,
   MAX_IP_TRIES,
   MAX_TARGET_H2_SESSIONS,
   PER_IP_CONNECT_MS,
@@ -258,6 +259,118 @@ export function openH2Stream(cacheState, key, entry, url, signal, budget, track,
   })
 }
 
+export async function dialSharedAlpnTls(cacheState, key, url, dialFn, signal, track) {
+  signal.throwIfAborted()
+  if (!cacheState?.pendingTargetDials) {
+    const socket = await dialFn(signal, track)
+    return { kind: 'socket', socket }
+  }
+  const existingH2 = cacheState.targetH2Sessions.get(key)
+  if (existingH2 && !existingH2.session.closed && !existingH2.session.destroyed) {
+    touchLru(cacheState.targetH2Sessions, key, existingH2, MAX_TARGET_H2_SESSIONS, closeTargetH2Entry)
+    return { kind: 'h2', entry: existingH2 }
+  }
+
+  let pending = cacheState.pendingTargetDials.get(key)
+  if (pending && (pending.settled || pending.controller.signal.aborted)) pending = null
+  if (!pending) {
+    const controller = new AbortController()
+    const dialActivity = []
+    const dialTrack = promise => { dialActivity.push(promise); return promise }
+    pending = {
+      controller,
+      waiters: new Set(),
+      dialActivity,
+      abortAll() { controller.abort() },
+      settled: false,
+      socket: null,
+      error: null,
+      h2Entry: null,
+      firstAssigned: false,
+    }
+    cacheState.pendingTargetDials.set(key, pending)
+    pending.promise = (async () => {
+      try {
+        const socket = await dialFn(controller.signal, dialTrack)
+        pending.socket = socket
+        if (controller.signal.aborted || pending.waiters.size === 0 || socket.destroyed || !socket.readable || !socket.writable) {
+          trackClose(socket, dialTrack)
+          try { socket.destroy() } catch {}
+          throw unavailable()
+        }
+        if (socket.alpnProtocol === 'h2') {
+          pending.h2Entry = createTargetH2Entry(cacheState, key, url, socket)
+        }
+      } catch (err) {
+        pending.error = err ?? unavailable()
+      } finally {
+        pending.settled = true
+        if (cacheState.pendingTargetDials.get(key) === pending) cacheState.pendingTargetDials.delete(key)
+      }
+    })()
+  }
+
+  return await new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      if (pending.waiters.size === 0 && !pending.settled) {
+        if (cacheState.pendingTargetDials.get(key) === pending) cacheState.pendingTargetDials.delete(key)
+        pending.controller.abort()
+        for (const p of pending.dialActivity) track(p)
+        track(pending.promise.then(() => Promise.allSettled(pending.dialActivity)))
+      }
+      reject(unavailable())
+      return
+    }
+    let done = false
+    const waiter = {}
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort)
+      pending.waiters.delete(waiter)
+    }
+    const onAbort = () => {
+      if (done) return
+      done = true
+      cleanup()
+      if (pending.waiters.size === 0 && !pending.settled) {
+        if (cacheState.pendingTargetDials.get(key) === pending) cacheState.pendingTargetDials.delete(key)
+        pending.controller.abort()
+        for (const p of pending.dialActivity) track(p)
+        track(pending.promise.then(() => Promise.allSettled(pending.dialActivity)))
+      }
+      reject(unavailable())
+    }
+    pending.waiters.add(waiter)
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    pending.promise.then(() => {
+      if (done) return
+      done = true
+      cleanup()
+      if (!pending.h2Entry) {
+        for (const p of pending.dialActivity) track(p)
+      }
+      if (pending.error || !pending.socket) {
+        reject(pending.error ?? unavailable())
+        return
+      }
+      if (pending.h2Entry) {
+        if (pending.h2Entry.session.closed || pending.h2Entry.session.destroyed) {
+          reject(unavailable())
+          return
+        }
+        resolve({ kind: 'h2', entry: pending.h2Entry })
+        return
+      }
+      if (!pending.firstAssigned) {
+        pending.firstAssigned = true
+        resolve({ kind: 'socket', socket: pending.socket })
+      } else {
+        resolve({ kind: 'retry-own' })
+      }
+    })
+  })
+}
+
 export async function openTargetHttps(url, ip, signal, budget, track, accept = 'text/html, application/xhtml+xml', cacheState) {
   const key = `${ip}|${url.hostname}`
   const existing = cacheState.targetH2Sessions.get(key)
@@ -278,7 +391,24 @@ export async function openTargetHttps(url, ip, signal, budget, track, accept = '
       if (cacheState.targetH2Sessions.get(key) === existing) cacheState.targetH2Sessions.delete(key)
     }
   }
-  const socket = await connectAlpnTls(ip, url.hostname, signal, track)
+  const dialFn = (dialSignal, dialTrack) => connectAlpnTls(ip, url.hostname, dialSignal, dialTrack)
+  let dialed = await dialSharedAlpnTls(cacheState, key, url, dialFn, signal, track)
+  if (dialed.kind === 'retry-own') {
+    dialed = { kind: 'socket', socket: await dialFn(signal, track) }
+  }
+  if (dialed.kind === 'h2') {
+    const entry = dialed.entry
+    try {
+      return await openH2Stream(cacheState, key, entry, url, signal, budget, track, accept)
+    } catch (error) {
+      if (signal.aborted && cacheState.targetH2Sessions.get(key) === entry && entry.active === 0) {
+        cacheState.targetH2Sessions.delete(key)
+        try { entry.session.close() } catch {}
+      }
+      throw error
+    }
+  }
+  const socket = dialed.socket
   if (signal.aborted || socket.destroyed || !socket.readable || !socket.writable) {
     trackClose(socket, track)
     try { socket.destroy() } catch {}
@@ -342,39 +472,150 @@ export function openPage(url, address, signal, budget, track, accept = 'text/htm
 }
 
 export async function openWithFallback(url, ips, signal, budget, track, accept, identify, attempted, cacheState) {
-  let tried = 0
-  for (let idx = 0; idx < ips.length; idx++) {
-    const ip = ips[idx]
-    if (tried >= MAX_IP_TRIES) break
-    signal.throwIfAborted()
-    if (budget.left <= 0) throw unavailable()
-    if (attempted) {
-      if (attempted.has(ip)) continue
-      attempted.add(ip)
+  signal.throwIfAborted()
+  if (budget.left <= 0) throw unavailable()
+
+  const triedIps = attempted ?? new Set()
+  const pickNextIp = () => {
+    for (const ip of ips) {
+      if (triedIps.has(ip)) continue
+      triedIps.add(ip)
+      return ip
     }
-    tried++
-    const hasFallback = tried < MAX_IP_TRIES && ips.slice(idx + 1).some(nextIp => !attempted || !attempted.has(nextIp))
-    let ipControl, ipTimer
-    const attemptSignal = hasFallback
-      ? (() => {
-        ipControl = new AbortController()
-        ipTimer = setTimeout(() => ipControl.abort(), PER_IP_CONNECT_MS)
-        ipTimer?.unref?.()
-        return AbortSignal.any([signal, ipControl.signal])
-      })()
-      : signal
-    try {
-      if (identify && cacheState && url.protocol === 'https:') {
-        return await openTargetHttps(url, ip, attemptSignal, budget, track, accept, cacheState)
-      }
-      return await openPage(url, ip, attemptSignal, budget, track, accept, identify)
-    } catch (error) {
-      signal.throwIfAborted()
-      if (budget.left < 0) throw unavailable()
-      if (!hasFallback || tried >= MAX_IP_TRIES) throw error
-    } finally {
-      if (ipTimer !== undefined) clearTimeout(ipTimer)
-    }
+    return null
   }
-  throw unavailable()
+  const hasMoreIps = () => ips.some(ip => !triedIps.has(ip))
+
+  const openOne = (ip, attemptSignal) => {
+    if (identify && cacheState && url.protocol === 'https:') {
+      return openTargetHttps(url, ip, attemptSignal, budget, track, accept, cacheState)
+    }
+    return openPage(url, ip, attemptSignal, budget, track, accept, identify)
+  }
+
+  const firstIp = pickNextIp()
+  if (!firstIp) throw unavailable()
+
+  if (MAX_IP_TRIES <= 1 || !hasMoreIps()) {
+    return await openOne(firstIp, signal)
+  }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false
+    let tried = 0
+    let finished = 0
+    let lastError = null
+    let staggerTimer
+    const active = []
+
+    const clearStagger = () => {
+      if (staggerTimer !== undefined) {
+        clearTimeout(staggerTimer)
+        staggerTimer = undefined
+      }
+    }
+
+    const cleanupAll = () => {
+      clearStagger()
+      signal.removeEventListener('abort', onOuterAbort)
+      for (const a of active) {
+        if (a.timer !== undefined) {
+          clearTimeout(a.timer)
+          a.timer = undefined
+        }
+      }
+    }
+
+    const finishWin = (res, winner) => {
+      if (settled) {
+        try { res.destroy() } catch {}
+        return
+      }
+      settled = true
+      cleanupAll()
+      for (const a of active) {
+        if (a !== winner) {
+          try { a.control.abort() } catch {}
+        }
+      }
+      resolve(res)
+    }
+
+    const onOuterAbort = () => {
+      if (settled) return
+      settled = true
+      cleanupAll()
+      for (const a of active) {
+        try { a.control.abort() } catch {}
+      }
+      reject(unavailable())
+    }
+
+    if (signal.aborted) {
+      onOuterAbort()
+      return
+    }
+    signal.addEventListener('abort', onOuterAbort, { once: true })
+
+    const launchIp = ip => {
+      if (settled || signal.aborted || budget.left <= 0) return false
+      tried++
+      const control = new AbortController()
+      const attemptSignal = AbortSignal.any([signal, control.signal])
+      const entry = { ip, control, timer: undefined }
+      entry.timer = setTimeout(() => {
+        entry.timer = undefined
+        control.abort()
+      }, PER_IP_CONNECT_MS)
+      entry.timer?.unref?.()
+      active.push(entry)
+
+      ;(async () => await openOne(ip, attemptSignal))().then(
+        res => {
+          if (entry.timer !== undefined) {
+            clearTimeout(entry.timer)
+            entry.timer = undefined
+          }
+          finishWin(res, entry)
+        },
+        err => {
+          if (entry.timer !== undefined) {
+            clearTimeout(entry.timer)
+            entry.timer = undefined
+          }
+          finished++
+          lastError = err
+          if (settled) return
+          if (signal.aborted || budget.left < 0) {
+            settled = true
+            cleanupAll()
+            reject(unavailable())
+            return
+          }
+          if (tried < MAX_IP_TRIES) {
+            clearStagger()
+            const nextIp = pickNextIp()
+            if (nextIp && launchIp(nextIp)) return
+          }
+          if (finished >= tried) {
+            settled = true
+            cleanupAll()
+            reject(lastError ?? unavailable())
+          }
+        },
+      )
+      return true
+    }
+
+    launchIp(firstIp)
+    if (!settled && tried < MAX_IP_TRIES && hasMoreIps()) {
+      staggerTimer = setTimeout(() => {
+        staggerTimer = undefined
+        if (settled || signal.aborted || budget.left <= 0 || tried >= MAX_IP_TRIES) return
+        const nextIp = pickNextIp()
+        if (nextIp) launchIp(nextIp)
+      }, HAPPY_EYEBALLS_DELAY_MS)
+      staggerTimer?.unref?.()
+    }
+  })
 }

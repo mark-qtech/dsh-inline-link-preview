@@ -1,7 +1,7 @@
 import dns from 'node:dns/promises'
 import { MIMEType } from 'node:util'
 import { header, htmlPrefix, jsonBody } from './net/charset.js'
-import { connectAutoHttps, connectWithProvider, dnsCacheStates, resolveSystem } from './net/doh.js'
+import { connectAutoHttps, connectWithProvider, dnsCacheStates, resolveSystemCached } from './net/doh.js'
 import { openWithFallback } from './net/http-pool.js'
 import {
   connectViaLoopbackProxy,
@@ -46,19 +46,29 @@ async function readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publ
     if (proxy.status === 'ok') {
       res = await connectViaLoopbackProxy({ proxy, url, signal, budget, track, accept, cacheState })
     } else {
-      const { v4, v6, isFakeOnly } = await resolveSystem(resolver, url.hostname, track)
+      const useCache = hop === 0
+      let sys = await resolveSystemCached(resolver, url.hostname, track, cacheState, useCache)
       signal.throwIfAborted()
       if (budget.left <= 0) throw unavailable()
-      const useCache = hop === 0
-      if (isFakeOnly && fallbackMode) {
-        if (fallbackMode === 'auto' && url.protocol === 'https:') {
-          res = await connectAutoHttps(url, signal, budget, track, accept, cacheState, `auto:${url.hostname}`, useCache)
-        } else {
-          res = await connectWithProvider('cloudflare', url, signal, budget, track, accept, cacheState, `cf:${url.hostname}`, useCache)
+      const connectResolved = async info => {
+        if (info.isFakeOnly && fallbackMode) {
+          if (fallbackMode === 'auto' && url.protocol === 'https:') {
+            return await connectAutoHttps(url, signal, budget, track, accept, cacheState, `auto:${url.hostname}`, useCache)
+          }
+          return await connectWithProvider('cloudflare', url, signal, budget, track, accept, cacheState, `cf:${url.hostname}`, useCache)
         }
-      } else {
-        const ips = validateFamilies(v4, v6)
-        res = await openWithFallback(url, ips, signal, budget, track, accept, true, undefined, cacheState)
+        const ips = validateFamilies(info.v4, info.v6)
+        return await openWithFallback(url, ips, signal, budget, track, accept, true, undefined, cacheState)
+      }
+      try {
+        res = await connectResolved(sys)
+      } catch (err) {
+        if (!sys.fromCache || signal.aborted || budget.left <= 0) throw err
+        cacheState?.systemDns?.delete(url.hostname)
+        sys = await resolveSystemCached(resolver, url.hostname, track, cacheState, useCache)
+        signal.throwIfAborted()
+        if (budget.left <= 0) throw unavailable()
+        res = await connectResolved(sys)
       }
     }
 

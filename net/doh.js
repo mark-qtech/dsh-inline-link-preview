@@ -10,6 +10,7 @@ import {
   MAX_DNS_RESPONSE,
   MAX_DNS_TTL_MS,
   MIN_DNS_TTL_MS,
+  SYS_DNS_TTL_MS,
   fakeV4,
   unavailable,
   validateFamilies,
@@ -35,10 +36,17 @@ const DOH_PROVIDERS = {
 // An opaque token holds short-TTL validated DoH results across initial hops only,
 // plus pooled HTTP/2 DoH sessions cleared on reset. Redirects always resolve fresh.
 export function createDnsCache() {
-  const state = { entries: new Map(), h2Sessions: new Map(), targetH2Sessions: new Map() }
+  const state = {
+    entries: new Map(),
+    systemDns: new Map(),
+    h2Sessions: new Map(),
+    targetH2Sessions: new Map(),
+    pendingTargetDials: new Map(),
+  }
   const token = Object.freeze({
     clear() {
       state.entries.clear()
+      state.systemDns.clear()
       for (const entry of state.h2Sessions.values()) {
         try { entry.session.close() } catch {}
         try { entry.session.destroy() } catch {}
@@ -50,6 +58,10 @@ export function createDnsCache() {
         try { entry.socket?.destroy() } catch {}
       }
       state.targetH2Sessions.clear()
+      for (const entry of state.pendingTargetDials.values()) {
+        try { entry.abortAll?.() } catch {}
+      }
+      state.pendingTargetDials.clear()
     },
   })
   dnsCacheStates.set(token, state)
@@ -308,6 +320,33 @@ export async function resolveSystem(resolver, host, track) {
   if (!Array.isArray(v4) || !Array.isArray(v6) || (!v4.length && !v6.length) || v4.length + v6.length > 64) throw unavailable()
   const isFakeOnly = v4.length > 0 && v6.length === 0 && v4.every(ip => isIP(ip) === 4 && fakeV4.check(ip, 'ipv4'))
   return { v4, v6, isFakeOnly }
+}
+
+export async function resolveSystemCached(resolver, host, track, cacheState, useCache) {
+  const sysEntries = cacheState?.systemDns
+  if (useCache && sysEntries) {
+    const cached = sysEntries.get(host)
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return { v4: [...cached.v4], v6: [...cached.v6], isFakeOnly: cached.isFakeOnly, fromCache: true }
+      }
+      sysEntries.delete(host)
+    }
+  }
+  const fresh = await resolveSystem(resolver, host, track)
+  if (useCache && sysEntries) {
+    sysEntries.delete(host)
+    sysEntries.set(host, {
+      v4: [...fresh.v4],
+      v6: [...fresh.v6],
+      isFakeOnly: fresh.isFakeOnly,
+      expiresAt: Date.now() + SYS_DNS_TTL_MS,
+    })
+    if (sysEntries.size > MAX_DNS_CACHE_ENTRIES) {
+      sysEntries.delete(sysEntries.keys().next().value)
+    }
+  }
+  return { ...fresh, fromCache: false }
 }
 
 async function openFromCache(url, cacheState, cacheKey, signal, budget, track, accept) {

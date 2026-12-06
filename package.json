@@ -1,6 +1,6 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Turn long URLs into clean 'icon + title' chips in the DeepSeek Harness composer and sent messages, plus instant @ recent-link reuse—while copying and sending always keep the original URLs (never attaches page body). Supports Feishu/Lark, WeChat, Bilibili (incl. b23.tv), GitHub, YouTube, arXiv, ModelScope, OpenReview, and 20+ sites.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",

@@ -1124,6 +1124,22 @@ function createTitleStore({ isFeishuKind, publicTtlMs = 10 * 60 * 1000, feishuTt
     notify()
   }
 
+  function setMany(list) {
+    if (!Array.isArray(list) || !list.length) return
+    let wrote = false
+    const now = Date.now()
+    for (const item of list) {
+      const key = item?.key, title = item?.title, kind = item?.kind
+      if (!key || !title) continue
+      const ttl = isFeishuKind?.(kind) ? feishuTtlMs : publicTtlMs
+      entries.delete(key)
+      entries.set(key, { title, kind, expiresAt: now + ttl })
+      if (entries.size > maxEntries) entries.delete(entries.keys().next().value)
+      wrote = true
+    }
+    if (wrote) notify()
+  }
+
   function clear() {
     if (!entries.size && version === 0) return
     entries.clear()
@@ -1136,7 +1152,7 @@ function createTitleStore({ isFeishuKind, publicTtlMs = 10 * 60 * 1000, feishuTt
     return () => { listeners.delete(listener) }
   }
 
-  return { get, set, clear, subscribe, getVersion: () => version, get size() { return entries.size } }
+  return { get, set, setMany, clear, subscribe, getVersion: () => version, get size() { return entries.size } }
 }
 
 function createLazyPreviewQueue({ readTitle, titleStore, parseLink, concurrency = LAZY_MAX_CONCURRENCY } = {}) {
@@ -1232,6 +1248,7 @@ function createLinkUserText(require, parseLink) {
   function createLinkUserTextRule({ sourceId, URL_TOKEN_RE, trimMatchedUrl, computeExcludedRanges, getPolicyOptions }) {
     let cachedText = null
     let cachedExcluded = null
+    const re = new RegExp(URL_TOKEN_RE.source, URL_TOKEN_RE.flags)
     return {
       id: sourceId,
       order: 40,
@@ -1243,10 +1260,10 @@ function createLinkUserText(require, parseLink) {
         }
         const excluded = cachedExcluded
         const policy = typeof getPolicyOptions === 'function' ? getPolicyOptions() : undefined
-        const re = new RegExp(URL_TOKEN_RE.source, URL_TOKEN_RE.flags)
         re.lastIndex = Math.max(0, from)
         let exIdx = 0
-        for (const match of text.matchAll(re)) {
+        let match
+        while ((match = re.exec(text)) !== null) {
           const raw = trimMatchedUrl(match[0])
           if (!raw) continue
           const rawStart = match.index
@@ -1338,10 +1355,13 @@ function createLinkUserText(require, parseLink) {
         }, [title, historyEnabled, lookupUrl])
       }
 
-      const displayLabel = title || compactUrlLabel(ref)
+      const hasMemo = typeof React.useMemo === 'function'
+      const compactLabel = hasMemo ? React.useMemo(() => compactUrlLabel(ref), [ref]) : compactUrlLabel(ref)
+      const safeRef = hasMemo
+        ? React.useMemo(() => parseLink(ref)?.ref ?? '', [ref])
+        : (parseLink(ref)?.ref ?? '')
+      const displayLabel = title || compactLabel
       const nativeTitle = title ? `${title}\n${ref}` : ref
-      const parsedLink = parseLink(ref)
-      const safeRef = parsedLink ? parsedLink.ref : ''
 
       const chipStyle = {
         display: 'inline',
@@ -1801,6 +1821,86 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
     return ''
   }
 
+  async function readTitlesStream(urls, onChunkItems, signal, lang) {
+    if (!Array.isArray(urls) || !urls.length) return true
+    const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(12000)]) : AbortSignal.timeout(12000)
+    if (deadline.aborted) return true
+    const payload = { urls, ...(lang === 'en' ? { lang: 'en' } : lang === 'zh' ? { lang: 'zh' } : {}) }
+    let response
+    try {
+      response = await fetch('/feishu-link-preview/batch', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { accept: 'application/x-ndjson', 'content-type': 'application/json', 'x-dsh-inline-preview': '1' },
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+        signal: deadline,
+      })
+    } catch {
+      return Boolean(deadline.aborted)
+    }
+    if (!response?.ok) return false
+    const ct = typeof response.headers?.get === 'function' ? (response.headers.get('content-type') ?? '') : ''
+    if (!String(ct).toLowerCase().includes('application/x-ndjson')) return false
+
+    const emitLines = rawBlock => {
+      const out = []
+      for (const line of rawBlock.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const parsed = JSON.parse(trimmed)
+          const url = typeof parsed?.url === 'string' ? parsed.url : ''
+          if (!url) continue
+          const title = parsed.ok === true && typeof parsed.title === 'string'
+            ? parsed.title.trim().replace(/\s+/gu, ' ')
+            : ''
+          out.push({ url, title, kind: typeof parsed.kind === 'string' ? parsed.kind : undefined })
+        } catch {}
+      }
+      if (out.length) onChunkItems(out)
+    }
+
+    const reader = typeof response.body?.getReader === 'function' ? response.body.getReader() : null
+    if (reader) {
+      const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null
+      let buffer = ''
+      try {
+        while (!deadline.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          if (!value) continue
+          const textChunk = typeof value === 'string'
+            ? value
+            : decoder
+              ? decoder.decode(value, { stream: true })
+              : ''
+          buffer += textChunk
+          const lastNl = buffer.lastIndexOf('\n')
+          if (lastNl >= 0) {
+            emitLines(buffer.slice(0, lastNl))
+            buffer = buffer.slice(lastNl + 1)
+          }
+        }
+        if (decoder) buffer += decoder.decode()
+        if (buffer.trim()) emitLines(buffer)
+      } catch {
+        return true
+      } finally {
+        try { await reader.cancel?.() } catch {}
+      }
+      return true
+    }
+    if (typeof response.text === 'function') {
+      try {
+        const fullText = await response.text()
+        if (fullText) emitLines(fullText)
+      } catch {}
+      return true
+    }
+    return false
+  }
+
   function insertChip(api, start, end, pasteEnd, draftRev, ref, title, trailing) {
     const caret = api.actions.captureInsertion()
     if (caret.draftRev !== draftRev || caret.start !== pasteEnd || caret.end !== pasteEnd) return false
@@ -1851,7 +1951,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
     let anyInserted = false
     let stopped = false
 
-    function replaceItem(item, title) {
+    function replaceItemCore(item, title) {
       if (stopped || item.replaced || !title || signal.aborted || !api.current()) return false
       const caret = api.actions.captureInsertion()
       if (caret.draftRev !== expectedRev || caret.start !== expectedCaret || caret.end !== expectedCaret) {
@@ -1885,13 +1985,23 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
           other.end += delta
         }
       }
-      if (pos.start !== pasteEnd) {
-        if (!api.actions.insertText('', { start: pasteEnd, end: pasteEnd, draftRev: pos.draftRev })) {
-          stopped = true
-          return true
-        }
-        pos = api.actions.captureInsertion()
+      expectedRev = pos.draftRev
+      expectedCaret = pos.start
+      return true
+    }
+
+    function restoreCaret() {
+      if (stopped || signal.aborted || !api.current() || expectedCaret === pasteEnd) return true
+      const caret = api.actions.captureInsertion()
+      if (caret.draftRev !== expectedRev || caret.start !== expectedCaret || caret.end !== expectedCaret) {
+        stopped = true
+        return false
       }
+      if (!api.actions.insertText('', { start: pasteEnd, end: pasteEnd, draftRev: expectedRev })) {
+        stopped = true
+        return false
+      }
+      const pos = api.actions.captureInsertion()
       expectedRev = pos.draftRev
       expectedCaret = pos.start
       return true
@@ -1908,16 +2018,19 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
     }
 
     const uncached = []
+    let cachedReplaced = false
     for (const group of groupMap.values()) {
       const cached = typeof api.cachedTitle === 'function' ? api.cachedTitle(group.lookup) : ''
       if (cached) {
         for (const item of group.items) {
-          if (!replaceItem(item, cached)) break
+          if (!replaceItemCore(item, cached)) break
+          cachedReplaced = true
         }
       } else {
         uncached.push(group)
       }
     }
+    if (cachedReplaced) restoreCaret()
 
     if (!uncached.length || stopped) return Promise.resolve(anyInserted)
 
@@ -1925,46 +2038,138 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
     let doneCount = 0
     let progressShown = false
     const failedGroups = new Set()
+    const raf = typeof window !== 'undefined' && typeof window?.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame.bind(window)
+      : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null)
+    const caf = typeof window !== 'undefined' && typeof window?.cancelAnimationFrame === 'function'
+      ? window.cancelAnimationFrame.bind(window)
+      : (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null)
 
-    async function runPool(groups, concurrency, activeSignal, trackStats = true) {
-      if (!groups.length || stopped || activeSignal.aborted) return
-      let nextIndex = 0
-      const workers = Array.from({ length: Math.min(concurrency, groups.length) }, async () => {
-        while (nextIndex < groups.length && !stopped && !activeSignal.aborted && api.current()) {
-          const group = groups[nextIndex++]
-          let title = ''
-          try { title = await api.readTitle(group.lookup, activeSignal) } catch { /* Keep the usable links. */ }
+    async function runSet(targetGroups, activeSignal, trackStats) {
+      const pendingQueue = []
+      let rafId = null
+
+      const flushQueue = () => {
+        rafId = null
+        if (!pendingQueue.length) return
+        const batch = pendingQueue.splice(0, pendingQueue.length)
+        let batchReplaced = false
+        let statsAdvanced = false
+        for (const { group, title } of batch) {
           if (stopped || activeSignal.aborted || !api.current()) continue
           let insertedThisGroup = false
           if (title) {
             for (const item of group.items) {
-              if (!replaceItem(item, title)) break
+              if (!replaceItemCore(item, title)) break
               insertedThisGroup = true
+              batchReplaced = true
             }
           }
           if (insertedThisGroup) failedGroups.delete(group)
           else failedGroups.add(group)
           if (trackStats) {
             doneCount++
-            if (progressShown && !stopped && !activeSignal.aborted && api.current()) {
-              api.onProgress?.({ phase: 'loading', done: doneCount, total: uncached.length })
-            }
+            statsAdvanced = true
           }
         }
-      })
-      await Promise.all(workers)
-    }
-
-    async function runSet(targetGroups, activeSignal, trackStats) {
-      const feishuGroups = [], publicGroups = []
-      for (const group of targetGroups) {
-        if (FEISHU_KINDS.has(group.kind)) feishuGroups.push(group)
-        else publicGroups.push(group)
+        if (batchReplaced) restoreCaret()
+        if (statsAdvanced && progressShown && !stopped && !activeSignal.aborted && api.current()) {
+          api.onProgress?.({ phase: 'loading', done: doneCount, total: uncached.length })
+        }
       }
-      await Promise.all([
-        runPool(publicGroups, PUBLIC_BATCH_CONCURRENCY, activeSignal, trackStats),
-        runPool(feishuGroups, FEISHU_BATCH_CONCURRENCY, activeSignal, trackStats),
-      ])
+
+      const scheduleFlush = () => {
+        if (stopped || activeSignal.aborted || !api.current()) {
+          pendingQueue.length = 0
+          return
+        }
+        if (!raf) {
+          flushQueue()
+          return
+        }
+        if (rafId === null) rafId = raf(flushQueue)
+      }
+
+      const onAbortFlush = () => {
+        if (rafId !== null && caf) {
+          caf(rafId)
+          rafId = null
+        }
+        pendingQueue.length = 0
+      }
+      activeSignal.addEventListener('abort', onAbortFlush, { once: true })
+
+      async function runPool(groups, concurrency) {
+        if (!groups.length || stopped || activeSignal.aborted) return
+        let nextIndex = 0
+        const workers = Array.from({ length: Math.min(concurrency, groups.length) }, async () => {
+          while (nextIndex < groups.length && !stopped && !activeSignal.aborted && api.current()) {
+            const group = groups[nextIndex++]
+            let title = ''
+            try { title = await api.readTitle(group.lookup, activeSignal) } catch { /* Keep the usable links. */ }
+            if (stopped || activeSignal.aborted || !api.current()) continue
+            pendingQueue.push({ group, title })
+            scheduleFlush()
+          }
+        })
+        await Promise.all(workers)
+      }
+
+      try {
+        if (targetGroups.length >= 2 && typeof api.readTitleBatch === 'function') {
+          const groupByUrl = new Map(targetGroups.map(g => [g.lookup, g]))
+          const seen = new Set()
+          let streamed = false
+          try {
+            streamed = await api.readTitleBatch(
+              targetGroups.map(g => g.lookup),
+              items => {
+                if (stopped || activeSignal.aborted || !api.current()) return
+                let pushed = false
+                for (const item of items) {
+                  const group = groupByUrl.get(item?.url)
+                  if (!group || seen.has(group)) continue
+                  seen.add(group)
+                  pendingQueue.push({ group, title: item?.title ?? '' })
+                  pushed = true
+                }
+                if (pushed) scheduleFlush()
+              },
+              activeSignal,
+            ) === true
+          } catch {
+            streamed = false
+          }
+          if (streamed) {
+            if (!stopped && !activeSignal.aborted && api.current()) {
+              for (const group of targetGroups) {
+                if (!seen.has(group)) {
+                  seen.add(group)
+                  pendingQueue.push({ group, title: '' })
+                }
+              }
+            }
+            return
+          }
+        }
+        const feishuGroups = [], publicGroups = []
+        for (const group of targetGroups) {
+          if (FEISHU_KINDS.has(group.kind)) feishuGroups.push(group)
+          else publicGroups.push(group)
+        }
+        await Promise.all([
+          runPool(publicGroups, PUBLIC_BATCH_CONCURRENCY),
+          runPool(feishuGroups, FEISHU_BATCH_CONCURRENCY),
+        ])
+      } finally {
+        activeSignal.removeEventListener('abort', onAbortFlush)
+        if (rafId !== null && caf) {
+          caf(rafId)
+          rafId = null
+        }
+        if (!stopped && !activeSignal.aborted && api.current()) flushQueue()
+        else pendingQueue.length = 0
+      }
     }
 
     function notifySettled() {
@@ -2286,6 +2491,50 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
       return title
     }
 
+    async function readTitleBatchCached(urls, onItems, signal) {
+      const lang = currentLang()
+      const epoch = cacheEpoch
+      const uncachedUrls = []
+      const cachedDeliveries = []
+      for (const url of urls) {
+        const cached = cachedTitle(url)
+        if (cached) cachedDeliveries.push({ url, title: cached })
+        else uncachedUrls.push(url)
+      }
+      if (cachedDeliveries.length && !signal?.aborted) {
+        onItems(cachedDeliveries)
+      }
+      if (!uncachedUrls.length) return true
+      return await readTitlesStream(uncachedUrls, items => {
+        if (!items.length || signal?.aborted) return
+        const cacheEntries = []
+        for (const item of items) {
+          if (!item.title || epoch !== cacheEpoch) continue
+          const key = cacheKey(item.url, lang)
+          const parsed = parseWithConfig(item.url) ?? parseLink(item.url)
+          const kind = parsed?.kind ?? item.kind
+          cacheEntries.push({ key, title: item.title, kind })
+          if (parsed) recordRecent(parsed, item.title)
+        }
+        if (cacheEntries.length && epoch === cacheEpoch) {
+          if (titleStore && typeof titleStore.setMany === 'function') {
+            titleStore.setMany(cacheEntries)
+          } else if (titleStore) {
+            for (const entry of cacheEntries) titleStore.set(entry.key, entry.title, entry.kind)
+          } else {
+            const now = Date.now()
+            for (const entry of cacheEntries) {
+              const ttl = FEISHU_KINDS.has(entry.kind) ? FEISHU_CACHE_TTL_MS : PUBLIC_CACHE_TTL_MS
+              fallbackMap.delete(entry.key)
+              fallbackMap.set(entry.key, { title: entry.title, expiresAt: now + ttl })
+              if (fallbackMap.size > CLIENT_CACHE_MAX) fallbackMap.delete(fallbackMap.keys().next().value)
+            }
+          }
+        }
+        onItems(items)
+      }, signal, lang)
+    }
+
     const configSubscribers = new Set()
     const notifyConfigSubscribers = () => {
       for (const listener of [...configSubscribers]) listener()
@@ -2508,7 +2757,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
             editor.contains(editor.ownerDocument.activeElement) && sessions.binding(sessionId) === binding &&
             input.state.getSnapshot().phase === 'plain'
           const result = pasteLink(data.getData('text/plain'), {
-            session: binding.ctx, actions: inputActions, current, parse: parseWithConfig, cachedTitle, readTitle: readTitleCached, onResolved: recordRecent,
+            session: binding.ctx, actions: inputActions, current, parse: parseWithConfig, cachedTitle, readTitle: readTitleCached, readTitleBatch: readTitleBatchCached, onResolved: recordRecent,
             unavailable: kind => input.notify('error', t(kind === 'mixed' ? 'mixed' : FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
             onProgress(info) {
               if (hasState) setBatchBanner({ kind: 'loading', ...info })
@@ -2587,7 +2836,6 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
         fontSize: 12,
         whiteSpace: 'nowrap',
         background: 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1))',
-        backdropFilter: 'var(--dsw-menu-backdrop-filter, blur(12px))',
         border: '1px solid var(--dsw-alias-border-l2)',
         color: 'var(--dsw-alias-label-secondary)',
         boxShadow: '0 2px 8px rgba(0,0,0,0.08)',
@@ -2615,7 +2863,7 @@ function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
     }
     ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, id: SOURCE, order: 10 }, PasteScope))
   }
-  return { inject: ['slots', 'sessions', 'conversation', 'inputTriggers', 'locale'], apply, parseLink, extractLinks, pasteLink, watchInterruptions, readTitle }
+  return { inject: ['slots', 'sessions', 'conversation', 'inputTriggers', 'locale'], apply, parseLink, extractLinks, pasteLink, watchInterruptions, readTitle, readTitlesStream }
 }
 
 window.__ModuleLoader__.load({ id: "dsh-inline-link-preview", factory(require) { return composer(require, parseLink, createDnsConfigUi, { createTitleStore, createLazyPreviewQueue, createLinkUserText, detectPlatform, compactUrlLabel, createRecentLinksStore }) } })

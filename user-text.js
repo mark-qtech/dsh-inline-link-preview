@@ -95,6 +95,22 @@ export function createTitleStore({ isFeishuKind, publicTtlMs = 10 * 60 * 1000, f
     notify()
   }
 
+  function setMany(list) {
+    if (!Array.isArray(list) || !list.length) return
+    let wrote = false
+    const now = Date.now()
+    for (const item of list) {
+      const key = item?.key, title = item?.title, kind = item?.kind
+      if (!key || !title) continue
+      const ttl = isFeishuKind?.(kind) ? feishuTtlMs : publicTtlMs
+      entries.delete(key)
+      entries.set(key, { title, kind, expiresAt: now + ttl })
+      if (entries.size > maxEntries) entries.delete(entries.keys().next().value)
+      wrote = true
+    }
+    if (wrote) notify()
+  }
+
   function clear() {
     if (!entries.size && version === 0) return
     entries.clear()
@@ -107,7 +123,7 @@ export function createTitleStore({ isFeishuKind, publicTtlMs = 10 * 60 * 1000, f
     return () => { listeners.delete(listener) }
   }
 
-  return { get, set, clear, subscribe, getVersion: () => version, get size() { return entries.size } }
+  return { get, set, setMany, clear, subscribe, getVersion: () => version, get size() { return entries.size } }
 }
 
 export function createLazyPreviewQueue({ readTitle, titleStore, parseLink, concurrency = LAZY_MAX_CONCURRENCY } = {}) {
@@ -203,6 +219,7 @@ export function createLinkUserText(require, parseLink) {
   function createLinkUserTextRule({ sourceId, URL_TOKEN_RE, trimMatchedUrl, computeExcludedRanges, getPolicyOptions }) {
     let cachedText = null
     let cachedExcluded = null
+    const re = new RegExp(URL_TOKEN_RE.source, URL_TOKEN_RE.flags)
     return {
       id: sourceId,
       order: 40,
@@ -214,10 +231,10 @@ export function createLinkUserText(require, parseLink) {
         }
         const excluded = cachedExcluded
         const policy = typeof getPolicyOptions === 'function' ? getPolicyOptions() : undefined
-        const re = new RegExp(URL_TOKEN_RE.source, URL_TOKEN_RE.flags)
         re.lastIndex = Math.max(0, from)
         let exIdx = 0
-        for (const match of text.matchAll(re)) {
+        let match
+        while ((match = re.exec(text)) !== null) {
           const raw = trimMatchedUrl(match[0])
           if (!raw) continue
           const rawStart = match.index
@@ -309,10 +326,13 @@ export function createLinkUserText(require, parseLink) {
         }, [title, historyEnabled, lookupUrl])
       }
 
-      const displayLabel = title || compactUrlLabel(ref)
+      const hasMemo = typeof React.useMemo === 'function'
+      const compactLabel = hasMemo ? React.useMemo(() => compactUrlLabel(ref), [ref]) : compactUrlLabel(ref)
+      const safeRef = hasMemo
+        ? React.useMemo(() => parseLink(ref)?.ref ?? '', [ref])
+        : (parseLink(ref)?.ref ?? '')
+      const displayLabel = title || compactLabel
       const nativeTitle = title ? `${title}\n${ref}` : ref
-      const parsedLink = parseLink(ref)
-      const safeRef = parsedLink ? parsedLink.ref : ''
 
       const chipStyle = {
         display: 'inline',

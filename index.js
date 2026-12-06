@@ -25,11 +25,14 @@ import {
 import { extractWebAdapterTitle, parseWebAdapter } from './web-adapter.js'
 
 const ROUTE = '/feishu-link-preview'
+const BATCH_ROUTE = '/feishu-link-preview/batch'
 const DIAGNOSTICS_ROUTE = '/feishu-link-preview/diagnostics'
 const CACHE_CLEAR_ROUTE = '/feishu-link-preview/cache/clear'
 const CACHE_TTL_MS = 10 * 60 * 1000
 const FAILURE_TTL_MS = 15 * 1000
 const MAX_CACHE_ENTRIES = 200
+const MAX_BATCH_URLS = 30
+const MAX_BATCH_BODY_BYTES = 32 * 1024
 const INSPECT_TIMEOUT_MS = 8000
 const GH_TIMEOUT_MS = 6000
 const CLI_DIAG_TIMEOUT_MS = 3000
@@ -627,6 +630,20 @@ export function createMetadataLookup({
     return subscribe(key, job, callerSignal, wantDebug, startedAt)
   }
 
+  lookup.peek = (target, options) => {
+    if (!target || typeof target.lookup !== 'string') return null
+    const safeLang = options?.lang === 'en' ? 'en' : 'zh'
+    const key = target.kind === 'wiki_space' && safeLang === 'en' ? `${target.lookup}#lang=en` : target.lookup
+    const cached = cache.get(key)
+    if (!(cached?.expiresAt > Date.now())) return null
+    if (options?.debug === true) {
+      return {
+        ...cached.value,
+        debug: { source: cached.source ?? 'cache', cacheHit: true, elapsedMs: 0 },
+      }
+    }
+    return cached.value
+  }
   lookup.reset = () => {
     cache.clear()
     verifiedNpm.clear()
@@ -689,6 +706,176 @@ export function createHandler(ctx, metadataFor = createMetadataLookup(), { getPo
       if (controller.signal.aborted) return
       const result = await metadataFor(target, controller.signal, { lang, debug })
       if (!controller.signal.aborted && !alreadyClosed()) sendJson(res, 200, result)
+    } finally {
+      req.removeListener?.('aborted', disconnect)
+      req.removeListener?.('close', requestClosed)
+      res.removeListener?.('close', responseClosed)
+    }
+  }
+}
+
+async function readJsonRequestBody(req, limit) {
+  if (typeof req.body === 'string' || Buffer.isBuffer(req.body)) {
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body, 'utf8')
+    if (buf.length > limit) return null
+    return JSON.parse(buf.toString('utf8'))
+  }
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += bytes.length
+    if (size > limit) return null
+    chunks.push(bytes)
+  }
+  return JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
+}
+
+function waitAbortableDelay(ms, signal) {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise(resolve => {
+    let done = false
+    const onAbort = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer?.unref?.()
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export function createBatchHandler(ctx, metadataFor = createMetadataLookup(), { getPolicyOptions = () => ({}) } = {}) {
+  return async (req, res) => {
+    if (!admitOwner(ctx, req, res)) return
+
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'POST')
+      sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
+      return
+    }
+    if (req.headers?.['x-dsh-inline-preview'] !== '1') return sendEmpty(res, 403)
+
+    let parsed
+    try {
+      parsed = await readJsonRequestBody(req, MAX_BATCH_BODY_BYTES)
+    } catch {
+      parsed = null
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        !Array.isArray(parsed.urls) || parsed.urls.length === 0 || parsed.urls.length > MAX_BATCH_URLS ||
+        parsed.urls.some(u => typeof u !== 'string')) {
+      sendJson(res, 400, { ok: false, error: 'invalid-body' })
+      return
+    }
+
+    const lang = parsed.lang === 'en' ? 'en' : 'zh'
+    const debug = parsed.debug === true
+    const uniqueUrls = []
+    const seen = new Set()
+    for (const rawUrl of parsed.urls) {
+      if (seen.has(rawUrl)) continue
+      seen.add(rawUrl)
+      uniqueUrls.push(rawUrl)
+    }
+
+    let policyOptions = {}
+    try { policyOptions = getPolicyOptions() ?? {} } catch {}
+
+    const controller = new AbortController()
+    const disconnect = () => controller.abort()
+    const requestClosed = () => { if (req.aborted === true || req.complete === false) disconnect() }
+    const responseClosed = () => { if (res.writableFinished !== true) disconnect() }
+    const alreadyClosed = () => req.aborted === true ||
+      (req.complete === false && req.destroyed === true) ||
+      (res.destroyed === true && res.writableFinished !== true)
+    req.once?.('aborted', disconnect)
+    req.once?.('close', requestClosed)
+    res.once?.('close', responseClosed)
+
+    try {
+      if (alreadyClosed()) disconnect()
+      if (controller.signal.aborted) return
+
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/x-ndjson; charset=utf-8')
+      res.setHeader('cache-control', 'no-store')
+      res.setHeader('x-content-type-options', 'nosniff')
+      res.flushHeaders?.()
+
+      const writeLine = obj => {
+        if (controller.signal.aborted || alreadyClosed()) return
+        res.write(JSON.stringify(obj) + '\n')
+      }
+
+      const publicTasks = []
+      const feishuTasks = []
+      for (const rawUrl of uniqueUrls) {
+        const target = parseLink(rawUrl, policyOptions)
+        let validTarget = false
+        if (target) {
+          try {
+            validTarget = isDoc(target.kind) || isPublicPageUrl(new URL(target.lookup))
+          } catch { validTarget = false }
+        }
+        if (!validTarget) {
+          writeLine({
+            url: rawUrl,
+            ok: false,
+            error: 'invalid-url',
+            ...(debug ? { debug: { source: 'rejected-by-policy', cacheHit: false, elapsedMs: 0 } } : {}),
+          })
+          continue
+        }
+        const cachedHit = typeof metadataFor?.peek === 'function' ? metadataFor.peek(target, { lang, debug }) : null
+        if (cachedHit) {
+          writeLine({ url: rawUrl, ...cachedHit })
+          continue
+        }
+        if (isDoc(target.kind)) feishuTasks.push({ rawUrl, target })
+        else publicTasks.push({ rawUrl, target })
+      }
+
+      const runBatchPool = async (tasks, concurrency) => {
+        if (!tasks.length || controller.signal.aborted || alreadyClosed()) return
+        let nextIdx = 0
+        const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+          while (nextIdx < tasks.length && !controller.signal.aborted && !alreadyClosed()) {
+            const task = tasks[nextIdx++]
+            let result
+            for (let attempt = 0; attempt <= 3; attempt++) {
+              if (controller.signal.aborted || alreadyClosed()) return
+              result = await metadataFor(task.target, controller.signal, { lang, debug })
+              if (result?.ok === false && result?.error === 'busy' && attempt < 3 &&
+                  !controller.signal.aborted && !alreadyClosed()) {
+                await waitAbortableDelay(60, controller.signal)
+                continue
+              }
+              break
+            }
+            if (!controller.signal.aborted && !alreadyClosed() && result) {
+              writeLine({ url: task.rawUrl, ...result })
+            }
+          }
+        })
+        await Promise.all(workers)
+      }
+
+      await Promise.all([
+        runBatchPool(publicTasks, 6),
+        runBatchPool(feishuTasks, 2),
+      ])
+
+      if (!controller.signal.aborted && !alreadyClosed()) {
+        res.end()
+      }
     } finally {
       req.removeListener?.('aborted', disconnect)
       req.removeListener?.('close', requestClosed)
@@ -863,6 +1050,14 @@ export function apply(ctx, config = Config({})) {
       handler: createCacheClearHandler(ctx, metadataFor),
     }),
     'feishu-link-preview: cache clear route',
+  )
+  ctx.effect(
+    () => ctx.webServer.register({
+      kind: 'exact',
+      path: BATCH_ROUTE,
+      handler: createBatchHandler(ctx, metadataFor, { getPolicyOptions }),
+    }),
+    'feishu-link-preview: batch metadata route',
   )
   ctx.effect(
     () => ctx.webServer.register({

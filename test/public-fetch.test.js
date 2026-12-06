@@ -1462,4 +1462,161 @@ test('resolvePublicRedirect resolves exactly one validated HTTPS redirect withou
   await rejected(resolvePublicRedirect('http://b23.tv/DemoCode', { allowUrl: () => true }))
 })
 
+test('stopAfterHead cuts off immediately on <4 KiB </head> with title evidence, while script "</head>" waits for body', async t => {
+  t.mock.method(dns.Resolver.prototype, 'resolve4', async () => [ipv4])
+  t.mock.method(dns.Resolver.prototype, 'resolve6', async () => [])
+
+  let lastRes
+  t.mock.method(https, 'get', (options, cb) => {
+    const req = new EventEmitter()
+    req.closed = false
+    req.destroy = () => { if (!req.closed) { req.closed = true; req.emit('close') } }
+    const res = new PassThrough()
+    res.statusCode = 200
+    res.headersDistinct = { 'content-type': ['text/html; charset=utf-8'] }
+    res.once('close', () => req.destroy())
+    lastRes = res
+    queueMicrotask(() => {
+      cb(res)
+      if (options.path === '/tiny-head') {
+        res.write('<!doctype html><html><head><title>Instant Head Title</title></head>')
+        setTimeout(() => {
+          if (!res.destroyed) res.end('<body>delayed 50ms body</body></html>')
+        }, 50)
+        return
+      }
+      // Literal "</head>" inside <script> before title evidence -> wait until real </title></head>.
+      res.write('<!doctype html><html><script>const x="</head>";</script>')
+      setTimeout(() => {
+        if (!res.destroyed) res.end('<head><title>Real Deferred Title</title></head><body>ok</body></html>')
+      }, 10)
+    })
+    return req
+  })
+
+  const tiny = await readPublicHtml('https://fast-head.example.org/tiny-head', { stopAfterHead: true })
+  assert.match(tiny.html, /Instant Head Title/)
+  assert.equal(tiny.html.includes('delayed 50ms body'), false)
+  assert.equal(lastRes.destroyed, true)
+
+  const scriptFake = await readPublicHtml('https://fast-head.example.org/script-head', { stopAfterHead: true })
+  assert.match(scriptFake.html, /Real Deferred Title/)
+})
+
+test('Happy Eyeballs interleaves [v4[0], v6[0]] and races second IP after 250ms without 2s stall', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const v4a = ipv4, v4b = '93.184.216.35', v6a = ipv6
+  const hangGate = Promise.withResolvers()
+  const calls = network(t, options => {
+    if (options.hostname === v4a) return { responseGate: hangGate }
+    if (options.hostname === v6a) return { body: '<html><title>Happy Eyeballs v6 Wins</title></html>' }
+    return { error: Error('should not dial v4b before v6a') }
+  }, (_host, family) => family === 4 ? [v4a, v4b] : [v6a])
+
+  const op = readPublicHtml(page)
+  await new Promise(setImmediate)
+  assert.deepEqual(calls.http.map(c => c.options.hostname), [v4a])
+
+  t.mock.timers.tick(250)
+  await new Promise(setImmediate)
+  const res = await op
+  assert.match(res.html, /Happy Eyeballs v6 Wins/)
+  assert.deepEqual(calls.http.map(c => c.options.hostname), [v4a, v6a])
+  assert.equal(calls.http[0].req.destroyed, true)
+  hangGate.resolve()
+})
+
+test('initial-hop systemDns cache hits within 10s, bypasses redirects, and coalesces concurrent target H2 TLS dials', async t => {
+  let now = 2_000_000, dnsQueries = 0, tlsConnects = 0, h2Connects = 0, h2Streams = 0
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(dns.Resolver.prototype, 'resolve4', async () => { dnsQueries++; return [ipv4] })
+  t.mock.method(dns.Resolver.prototype, 'resolve6', async () => [])
+
+  t.mock.method(tls, 'connect', () => {
+    tlsConnects++
+    const socket = new EventEmitter()
+    socket.alpnProtocol = 'h2'
+    socket.readable = true
+    socket.writable = true
+    socket.destroyed = false
+    socket.closed = false
+    socket.ref = () => socket
+    socket.unref = () => socket
+    socket.destroy = () => {
+      if (!socket.destroyed) {
+        socket.destroyed = true
+        socket.closed = true
+        socket.emit('close')
+      }
+    }
+    setImmediate(() => socket.emit('secureConnect'))
+    return socket
+  })
+
+  t.mock.method(http2, 'connect', () => {
+    h2Connects++
+    const session = new EventEmitter()
+    session.closed = false
+    session.destroyed = false
+    session.ref = () => session
+    session.unref = () => session
+    session.setTimeout = () => session
+    session.close = () => { if (!session.closed) { session.closed = true; session.emit('close') } }
+    session.destroy = () => { session.destroyed = true; session.close() }
+    queueMicrotask(() => session.emit('connect'))
+    session.request = headers => {
+      h2Streams++
+      const stream = new PassThrough()
+      stream.end = () => stream
+      queueMicrotask(() => {
+        if (headers[':path'] === '/redir') {
+          stream.emit('response', { ':status': 302, location: 'https://target.h2.example.org/final' })
+          stream.push(null)
+          return
+        }
+        stream.emit('response', { ':status': 200, 'content-type': 'text/html; charset=utf-8' })
+        stream.push(`<html><head><title>Stream:${headers[':path']}</title></head></html>`)
+        stream.push(null)
+      })
+      return stream
+    }
+    return session
+  })
+
+  const dnsCache = createDnsCache()
+  // 4 concurrent HTTPS requests to same host coalesce into 1 TLS dial and 1 H2 session!
+  const results = await Promise.all([
+    readPublicHtml('https://target.h2.example.org/a', { dnsCache, stopAfterHead: true }),
+    readPublicHtml('https://target.h2.example.org/b', { dnsCache, stopAfterHead: true }),
+    readPublicHtml('https://target.h2.example.org/c', { dnsCache, stopAfterHead: true }),
+    readPublicHtml('https://target.h2.example.org/d', { dnsCache, stopAfterHead: true }),
+  ])
+  assert.deepEqual(results.map(r => r.html), [
+    '<html><head><title>Stream:/a</title></head></html>',
+    '<html><head><title>Stream:/b</title></head></html>',
+    '<html><head><title>Stream:/c</title></head></html>',
+    '<html><head><title>Stream:/d</title></head></html>',
+  ])
+  assert.equal(tlsConnects, 1)
+  assert.equal(h2Connects, 1)
+  assert.equal(h2Streams, 4)
+
+  // Within 10s TTL, repeated initial-hop lookup uses systemDns cache (0 extra resolve4 calls).
+  const dnsAfterBurst = dnsQueries
+  now += 5_000
+  await readPublicHtml('https://target.h2.example.org/cached-dns', { dnsCache, stopAfterHead: true })
+  assert.equal(dnsQueries, dnsAfterBurst)
+
+  // Redirect hop MUST bypass systemDns cache (issues 1 fresh resolve4 for target hop).
+  await readPublicHtml('https://target.h2.example.org/redir', { dnsCache, stopAfterHead: true })
+  assert.equal(dnsQueries, dnsAfterBurst + 1)
+
+  // After 10s TTL expiration, systemDns refreshes cleanly.
+  now += 10_000
+  await readPublicHtml('https://target.h2.example.org/expired-dns', { dnsCache, stopAfterHead: true })
+  assert.equal(dnsQueries, dnsAfterBurst + 2)
+  dnsCache.clear()
+})
+
+
 
