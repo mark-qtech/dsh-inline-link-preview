@@ -251,17 +251,26 @@ export function createDnsConfigController({ getForm, onChange = () => {}, schedu
 export function createDnsConfigStore({ form, schedule = setTimeout, cancel = clearTimeout, timeoutMs = 10_000 }) {
   const model = createDnsConfigModel()
   const listeners = new Set()
+  const settingsListeners = new Set()
+  const fieldPending = new Set()
   let alive = true
   let connected = false
   let unsubscribeForm
   let current
+  let currentSettings
   let controller
 
-  function getForm() {
+  function readRawState() {
     if (!alive || !connected) return undefined
+    try { return form.getSnapshot() } catch { return undefined }
+  }
+
+  function getForm() {
+    const state = readRawState()
+    if (state === undefined) return undefined
     try {
       return {
-        state: form.getSnapshot(),
+        state,
         mutate: typeof form.mutate === 'function' ? (...args) => form.mutate(...args) : undefined,
       }
     } catch {
@@ -271,7 +280,40 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
 
   function sameHost(a, b) {
     return a?.kind === b.kind && a?.value === b.value &&
-      a?.revision === b.revision && a?.writable === b.writable
+      a?.revision === b?.revision && a?.writable === b?.writable
+  }
+
+  function buildSettingsSnapshot() {
+    const raw = readRawState()
+    const ready = raw?.status === 'ready' && raw?.value && typeof raw.value === 'object' &&
+      typeof raw.revision === 'number' && Number.isFinite(raw.revision)
+    const val = ready ? raw.value : {}
+    return {
+      kind: !raw ? 'unavailable' : raw.status === 'loading' ? 'loading' : ready ? 'ready' : 'unavailable',
+      revision: ready ? raw.revision : undefined,
+      writable: ready && raw.writable === true && typeof form?.mutate === 'function',
+      pendingKeys: [...fieldPending],
+      values: {
+        cloudflareDnsFallback: typeof val.cloudflareDnsFallback === 'boolean' ? val.cloudflareDnsFallback : true,
+        historyMessagePreview: typeof val.historyMessagePreview === 'boolean' ? val.historyMessagePreview : false,
+      },
+    }
+  }
+
+  function sameSettings(a, b) {
+    if (!a || !b) return false
+    if (a.kind !== b.kind || a.revision !== b.revision || a.writable !== b.writable) return false
+    if (a.pendingKeys.length !== b.pendingKeys.length || a.pendingKeys.some((k, i) => k !== b.pendingKeys[i])) return false
+    return a.values.cloudflareDnsFallback === b.values.cloudflareDnsFallback &&
+      a.values.historyMessagePreview === b.values.historyMessagePreview
+  }
+
+  function publishSettings() {
+    if (!alive) return
+    const next = buildSettingsSnapshot()
+    if (currentSettings && sameSettings(currentSettings, next)) return
+    currentSettings = next
+    for (const listener of [...settingsListeners]) listener()
   }
 
   // Cache the whole projection: useSyncExternalStore must get the same object
@@ -280,16 +322,19 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     if (!alive) return
     const host = model.readSnapshot(getForm())
     const state = controller.getState()
-    if (current && current.state === state && sameHost(current.host, host)) return
-    current = {
-      host, state,
-      dirty: model.dirty(state),
-      conflict: model.conflict(state, host),
-      editable: model.canEdit(state, host),
-      saveable: model.canSave(state, host),
-      draftKey: model.draftKey(state),
+    const hostUnchanged = current && current.state === state && sameHost(current.host, host)
+    if (!hostUnchanged) {
+      current = {
+        host, state,
+        dirty: model.dirty(state),
+        conflict: model.conflict(state, host),
+        editable: model.canEdit(state, host),
+        saveable: model.canSave(state, host),
+        draftKey: model.draftKey(state),
+      }
+      for (const listener of [...listeners]) listener()
     }
-    for (const listener of [...listeners]) listener()
+    publishSettings()
   }
 
   controller = createDnsConfigController({ getForm, onChange: publish, schedule, cancel, timeoutMs })
@@ -321,6 +366,31 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     if (!alive) return () => {}
     listeners.add(listener)
     return () => { listeners.delete(listener) }
+  }
+
+  function subscribeSettings(listener) {
+    if (!alive) return () => {}
+    settingsListeners.add(listener)
+    return () => { settingsListeners.delete(listener) }
+  }
+
+  async function setField(key, value) {
+    if (!alive || !connected || typeof key !== 'string' || !key) return false
+    const raw = readRawState()
+    if (!raw || raw.status !== 'ready' || raw.writable !== true || typeof form.mutate !== 'function') return false
+    const revision = raw.revision
+    if (typeof revision !== 'number' || !Number.isFinite(revision)) return false
+    if (fieldPending.has(key)) return false
+    fieldPending.add(key)
+    publishSettings()
+    try {
+      return await form.mutate([{ op: 'set', path: [key], value }], revision) === true
+    } catch {
+      return false
+    } finally {
+      fieldPending.delete(key)
+      observe()
+    }
   }
 
   function set(value, expectedHost, expectedDraft) {
@@ -375,12 +445,16 @@ export function createDnsConfigStore({ form, schedule = setTimeout, cancel = cle
     } finally {
       controller.dispose()
       listeners.clear()
+      settingsListeners.clear()
     }
   }
 
   return {
     getSnapshot: () => current,
     subscribe,
+    getSettings: () => currentSettings,
+    subscribeSettings,
+    setField,
     edit: controller.edit,
     save: controller.save,
     set,
@@ -408,7 +482,11 @@ export function createDnsConfigUi(require) {
     const { host, state, dirty, conflict, editable, draftKey } = React.useSyncExternalStore(
       store.subscribe, store.getSnapshot, store.getSnapshot,
     )
+    const settings = store.getSettings && store.subscribeSettings
+      ? React.useSyncExternalStore(store.subscribeSettings, store.getSettings, store.getSettings)
+      : { kind: 'unavailable', writable: false, pendingKeys: [], values: { historyMessagePreview: false } }
     const descriptionId = React.useId()
+    const historyDescId = React.useId()
     const busy = state.phase !== 'idle'
     const children = [
       h('p', { key: 'disclosure', id: descriptionId, style: textStyle }, t('disclosure')),
@@ -455,6 +533,23 @@ export function createDnsConfigUi(require) {
       key: 'notice', role: notice === 'notConfirmed' ? 'alert' : 'status', style: textStyle,
     }, t(notice)))
     if (state.pendingUnknown) children.push(h('p', { key: 'pending', style: textStyle }, t('stillPending')))
+
+    if (settings.kind === 'ready') {
+      const historyPending = settings.pendingKeys.includes('historyMessagePreview')
+      children.push(h('hr', { key: 'sep-history', style: { border: 0, borderTop: '1px solid var(--dsw-alias-border-l2)', margin: '4px 0' } }))
+      children.push(h('label', { key: 'history-label', style: { display: 'flex', alignItems: 'center', gap: 8 } },
+        h('input', {
+          type: 'checkbox',
+          checked: Boolean(settings.values.historyMessagePreview),
+          disabled: !settings.writable || historyPending,
+          'aria-describedby': historyDescId,
+          style: { accentColor: 'var(--dsw-alias-brand-primary)' },
+          onChange: event => store.setField('historyMessagePreview', event.target.checked),
+        }),
+        h('span', null, t('historyPreviewLabel')),
+      ))
+      children.push(h('p', { key: 'history-help', id: historyDescId, style: textStyle }, t('historyPreviewHelp')))
+    }
 
     return h('div', { style: { display: 'grid', gap: 12, color: 'var(--dsw-alias-label-primary)' } }, children)
   }

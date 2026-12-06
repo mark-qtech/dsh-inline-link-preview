@@ -21,18 +21,27 @@ function loadClient() {
   return plugin
 }
 
-function makeContext({ service = true, served = true, initialValue = true } = {}) {
+function makeContext({ service = true, served = true, initialValue = true, initialHistory = false, uiConversation = null } = {}) {
   const registrations = [], dictionaries = new Map(), effects = [], subscribers = new Set(), operations = []
   const namespaces = []
   let source
-  let snapshot = { status: 'ready', value: { cloudflareDnsFallback: initialValue }, revision: 7, writable: true }
+  let snapshot = {
+    status: 'ready',
+    value: { cloudflareDnsFallback: initialValue, historyMessagePreview: initialHistory },
+    revision: 7,
+    writable: true,
+  }
   const form = {
     getSnapshot: () => snapshot,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener) },
     async mutate(ops, revision) {
       operations.push({ ops, revision })
       if (revision !== snapshot.revision) return false
-      snapshot = { ...snapshot, value: { cloudflareDnsFallback: ops[0].value }, revision: revision + 1 }
+      snapshot = {
+        ...snapshot,
+        value: { ...snapshot.value, [ops[0].path[0]]: ops[0].value },
+        revision: revision + 1,
+      }
       for (const listener of [...subscribers]) listener()
       return true
     },
@@ -49,13 +58,15 @@ function makeContext({ service = true, served = true, initialValue = true } = {}
     get(name) {
       if (name === 'inputTriggers') return { registerSource(value) { source = value; return () => {} } }
       if (name === 'configForms' && service) return forms
+      if (name === 'uiConversation' && uiConversation) return uiConversation
       return {}
     },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') effects.push(dispose); return dispose },
     inject(names, callback) {
       assert.equal(names.length, 1)
-      assert.equal(names[0], 'configForms')
-      if (service) callback(ctx)
+      assert.ok(names[0] === 'configForms' || names[0] === 'uiConversation')
+      if (names[0] === 'configForms' && service) callback(ctx)
+      if (names[0] === 'uiConversation' && uiConversation) callback(ctx)
     },
     locale: {
       register: (name, entries) => { dictionaries.set(name, entries); return () => {} },
@@ -290,4 +301,145 @@ test('mixed/lang locales exist, DNS toggle clears client titleCache without extr
   for (const cleanup of effectCleanups.reverse()) cleanup?.()
   for (const dispose of env.effects.reverse()) dispose()
 })
+
+test('registers conversation UserText rule (order 40) & node slot sharing titleStore cache and lazy-fetching only when historyMessagePreview is enabled', async () => {
+  const registeredRules = []
+  const uiConversation = {
+    userText: {
+      register(rule) {
+        registeredRules.push(rule)
+        return () => {}
+      },
+    },
+  }
+  const MockHoverCard = props => ({ type: 'HoverCard', props })
+  let plugin
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const fetched = []
+  let observeCallback = null
+  vm.runInNewContext(client, {
+    window: { __ModuleLoader__: { load(mod) { plugin = mod.factory(id => {
+      if (id === 'react') {
+        return {
+          createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
+          useRef: () => ({ current: { id: 'anchor-el' } }),
+          useEffect: fn => fn(),
+          useSyncExternalStore: (_sub, snap) => snap(),
+        }
+      }
+      if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return { HoverCard: MockHoverCard }
+      throw Error('unexpected require: ' + id)
+    }) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    IntersectionObserver: class {
+      observe(_el, ..._args) {}
+      unobserve() {}
+      disconnect() {}
+    },
+    async fetch(url) {
+      fetched.push(url)
+      return { ok: true, async json() { return { ok: true, title: 'Lazy Loaded History Title' } } }
+    },
+  })
+
+  // Test rule order=40 and code/markdown skipping.
+  const env = makeContext({ initialHistory: false, uiConversation })
+  let observedEl = null
+  const customClient = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const envEffects = []
+  plugin.apply(env.ctx)
+
+  assert.equal(registeredRules.length, 1)
+  const rule = registeredRules[0]
+  assert.equal(rule.id, 'feishu-link-preview')
+  assert.equal(rule.order, 40)
+  const msg = 'See `https://ignored.example.com` and [label](https://ignored2.example.com) then <https://ok.example.com/1>'
+  const m1 = rule.match(msg, 0, { read: () => undefined })
+  assert.ok(m1)
+  assert.equal(m1.id, 'feishu-link-preview')
+  assert.equal(msg.slice(m1.start, m1.end), 'https://ok.example.com/1')
+  assert.equal(m1.data.ref, 'https://ok.example.com/1')
+  assert.equal(rule.match(msg, m1.end, { read: () => undefined }), undefined)
+
+  const nodeReg = env.registrations.find(item => item.descriptor.name === 'conversation.user.text.node')
+  assert.ok(nodeReg)
+  assert.equal(nodeReg.descriptor.key, 'feishu-link-preview')
+
+  // When historyMessagePreview is false: zero network fetches!
+  const renderedOff = nodeReg.component({
+    node: { id: 'feishu-link-preview', start: 0, end: 24, data: m1.data },
+    raw: 'https://ok.example.com/1',
+    interactive: false,
+  })
+  assert.equal(renderedOff.type, MockHoverCard)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(fetched.length, 0)
+
+  // Turn historyMessagePreview on via bundle settings -> uncached node entering viewport fetches title cleanly.
+  const bundle = env.registrations.find(item => item.descriptor.name === 'plugins.bundle.config')
+  const store = bundle.component({ view: 'page', t: key => key }).props.store
+  assert.equal(store.getSettings().values.historyMessagePreview, false)
+  assert.equal(await store.setField('historyMessagePreview', true), true)
+  assert.equal(store.getSettings().values.historyMessagePreview, true)
+
+  // Render with real IntersectionObserver trigger using custom VM sandbox.
+  let ioPlugin
+  const ioFetched = []
+  vm.runInNewContext(customClient, {
+    window: { __ModuleLoader__: { load(mod) { ioPlugin = mod.factory(id => {
+      if (id === 'react') {
+        return {
+          createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
+          useRef: () => ({ current: { id: 'anchor-el' } }),
+          useEffect: fn => fn(),
+          useSyncExternalStore: (_sub, snap) => snap(),
+        }
+      }
+      if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return { HoverCard: MockHoverCard }
+      throw Error('unexpected')
+    }) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    IntersectionObserver: class {
+      constructor(cb) { observeCallback = cb }
+      observe(el) { observedEl = el }
+      unobserve() {}
+      disconnect() {}
+    },
+    async fetch(url) {
+      ioFetched.push(url)
+      return { ok: true, async json() { return { ok: true, title: 'Viewport Fetched Title' } } }
+    },
+  })
+  const ioEnv = makeContext({ initialHistory: true, uiConversation: { userText: { register: () => () => {} } } })
+  ioPlugin.apply(ioEnv.ctx)
+  const ioNode = ioEnv.registrations.find(item => item.descriptor.name === 'conversation.user.text.node')
+  ioNode.component({
+    node: { id: 'feishu-link-preview', start: 0, end: 24, data: m1.data },
+    raw: 'https://ok.example.com/1',
+    interactive: true,
+  })
+  assert.ok(observedEl)
+  assert.equal(ioFetched.length, 0, 'must wait for intersection before fetching')
+  observeCallback([{ target: observedEl, isIntersecting: true }])
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(ioFetched.length, 1)
+
+  const renderedAfter = ioNode.component({
+    node: { id: 'feishu-link-preview', start: 0, end: 24, data: m1.data },
+    raw: 'https://ok.example.com/1',
+    interactive: true,
+  })
+  assert.ok(renderedAfter.props.anchor.children.includes('Viewport Fetched Title'))
+
+  for (const dispose of [...env.effects, ...ioEnv.effects, ...envEffects].reverse()) dispose()
+})
+
 

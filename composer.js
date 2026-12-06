@@ -1,5 +1,6 @@
 // Installed as a plain DSH module-loader factory by build-client.js. No editor-private imports.
-export function composer(require, parseLink, createDnsConfigUi) {
+export function composer(require, parseLink, createDnsConfigUi, userTextHelpers = {}) {
+  const { createTitleStore, createLazyPreviewQueue, createLinkUserText } = userTextHelpers
   const SOURCE = 'feishu-link-preview' // stable across upgrades for restored drafts
   const SLOT = 'conversation.input.overlay'
   const NS = 'feishuLinkPreview'
@@ -411,41 +412,108 @@ export function composer(require, parseLink, createDnsConfigUi) {
 
     if (!uncached.length || stopped) return Promise.resolve(anyInserted)
 
-    const feishuGroups = [], publicGroups = []
-    for (const group of uncached) {
-      if (FEISHU_KINDS.has(group.kind)) feishuGroups.push(group)
-      else publicGroups.push(group)
-    }
+    const BATCH_PROGRESS_DELAY_MS = 250
+    let doneCount = 0
+    let progressShown = false
+    const failedGroups = new Set()
 
-    async function runPool(groups, concurrency) {
-      if (!groups.length || stopped || signal.aborted) return
+    async function runPool(groups, concurrency, activeSignal, trackStats = true) {
+      if (!groups.length || stopped || activeSignal.aborted) return
       let nextIndex = 0
       const workers = Array.from({ length: Math.min(concurrency, groups.length) }, async () => {
-        while (nextIndex < groups.length && !stopped && !signal.aborted && api.current()) {
+        while (nextIndex < groups.length && !stopped && !activeSignal.aborted && api.current()) {
           const group = groups[nextIndex++]
           let title = ''
-          try { title = await api.readTitle(group.lookup, signal) } catch { /* Keep the usable links. */ }
-          if (!title || stopped || signal.aborted || !api.current()) continue
-          for (const item of group.items) {
-            if (!replaceItem(item, title)) break
+          try { title = await api.readTitle(group.lookup, activeSignal) } catch { /* Keep the usable links. */ }
+          if (stopped || activeSignal.aborted || !api.current()) continue
+          let insertedThisGroup = false
+          if (title) {
+            for (const item of group.items) {
+              if (!replaceItem(item, title)) break
+              insertedThisGroup = true
+            }
+          }
+          if (insertedThisGroup) failedGroups.delete(group)
+          else failedGroups.add(group)
+          if (trackStats) {
+            doneCount++
+            if (progressShown && !stopped && !activeSignal.aborted && api.current()) {
+              api.onProgress?.({ phase: 'loading', done: doneCount, total: uncached.length })
+            }
           }
         }
       })
       await Promise.all(workers)
     }
 
-    return (async () => {
+    async function runSet(targetGroups, activeSignal, trackStats) {
+      const feishuGroups = [], publicGroups = []
+      for (const group of targetGroups) {
+        if (FEISHU_KINDS.has(group.kind)) feishuGroups.push(group)
+        else publicGroups.push(group)
+      }
       await Promise.all([
-        runPool(publicGroups, PUBLIC_BATCH_CONCURRENCY),
-        runPool(feishuGroups, FEISHU_BATCH_CONCURRENCY),
+        runPool(publicGroups, PUBLIC_BATCH_CONCURRENCY, activeSignal, trackStats),
+        runPool(feishuGroups, FEISHU_BATCH_CONCURRENCY, activeSignal, trackStats),
       ])
-      if (!anyInserted && !stopped && !signal.aborted && api.current()) {
-        const caret = api.actions.captureInsertion()
-        if (caret.draftRev === expectedRev && caret.start === expectedCaret && caret.end === expectedCaret) {
-          const hasFeishu = items.some(i => FEISHU_KINDS.has(i.link.kind))
-          const hasPublic = items.some(i => !FEISHU_KINDS.has(i.link.kind))
-          api.unavailable(hasFeishu && hasPublic ? 'mixed' : items[0].link.kind)
+    }
+
+    function notifySettled() {
+      if (stopped || signal.aborted || !api.current()) return
+      const unresolved = [...failedGroups]
+      if (!unresolved.length) {
+        api.onBatchSettled?.({ total: uncached.length, resolved: uncached.length, failed: 0, partial: false })
+        return
+      }
+      const caret = api.actions.captureInsertion()
+      if (caret.draftRev !== expectedRev || caret.start !== expectedCaret || caret.end !== expectedCaret) return
+      const resolvedCount = Math.max(0, uncached.length - unresolved.length)
+      if (!anyInserted) {
+        const hasFeishu = items.some(i => FEISHU_KINDS.has(i.link.kind))
+        const hasPublic = items.some(i => !FEISHU_KINDS.has(i.link.kind))
+        api.unavailable(hasFeishu && hasPublic ? 'mixed' : items[0].link.kind)
+      }
+      const retry = retrySignal => {
+        if (stopped || retrySignal?.aborted || !api.current()) return Promise.resolve(false)
+        const nowCaret = api.actions.captureInsertion()
+        if (nowCaret.draftRev !== expectedRev || nowCaret.start !== expectedCaret || nowCaret.end !== expectedCaret) {
+          stopped = true
+          return Promise.resolve(false)
         }
+        const effSignal = retrySignal ?? new AbortController().signal
+        return (async () => {
+          await runSet([...failedGroups], effSignal, false)
+          if (!effSignal.aborted && !stopped && api.current()) notifySettled()
+          return failedGroups.size === 0
+        })()
+      }
+      api.onBatchSettled?.({
+        total: uncached.length,
+        resolved: resolvedCount,
+        failed: unresolved.length,
+        partial: anyInserted,
+        retry,
+      })
+    }
+
+    return (async () => {
+      let progressTimer
+      if (uncached.length >= 2 && typeof api.onProgress === 'function' && typeof setTimeout === 'function') {
+        progressTimer = setTimeout(() => {
+          if (!stopped && !signal.aborted && api.current()) {
+            progressShown = true
+            api.onProgress?.({ phase: 'loading', done: doneCount, total: uncached.length })
+          }
+        }, BATCH_PROGRESS_DELAY_MS)
+        progressTimer?.unref?.()
+      }
+      try {
+        await runSet(uncached, signal, true)
+      } finally {
+        if (progressTimer !== undefined && typeof clearTimeout === 'function') clearTimeout(progressTimer)
+      }
+      if (!stopped && !signal.aborted && api.current()) {
+        notifySettled()
       }
       return anyInserted
     })()
@@ -484,6 +552,7 @@ export function composer(require, parseLink, createDnsConfigUi) {
 
   function watchInterruptions(card, view, cancel) {
     const interrupt = event => {
+      if (event.target?.closest?.('[data-link-preview-retry]')) return
       // Actual editing is caught by beforeinput/IME and the draft revision. Navigation is
       // checked against the captured selection; pressing Right at the end or Cmd+C is harmless.
       if (event.type === 'keydown' && !['Enter', 'Escape', 'Tab'].includes(event.key)) return
@@ -519,12 +588,24 @@ export function composer(require, parseLink, createDnsConfigUi) {
         document: '未读到飞书标题，已保留网址。请确认登录和文档权限，稍后可重新粘贴。',
         publicPage: '未能读取公开标题，已保留网址，可照常发送。',
         mixed: '未能读取这些飞书与公开链接的标题，已保留全部网址。飞书链接请确认登录与权限，其余可照常发送。',
+        batchLoading: '正在批量获取 {n} 条链接标题…',
+        batchPartial: '已显示 {ok} 条链接标题，另有 {fail} 条未取到。',
+        retry: '重试失败链接',
+        copyUrl: '复制原网址',
+        copied: '已复制',
+        openLink: '打开链接',
       },
       en: {
         lang: 'en',
         document: 'Title unavailable; the URL is still here. Check your lark-cli sign-in and document access, then paste again shortly.',
         publicPage: 'No public title was available. The URL is still here and can be sent as usual.',
         mixed: 'No titles were available for these Feishu and public links; all URLs are still here. Check your lark-cli sign-in and access for Feishu links, or send as usual.',
+        batchLoading: 'Fetching titles for {n} links…',
+        batchPartial: 'Previewed {ok} links; {fail} unavailable.',
+        retry: 'Retry failed',
+        copyUrl: 'Copy URL',
+        copied: 'Copied',
+        openLink: 'Open link',
       },
     }), 'link-preview: paste feedback')
     const t = ctx.locale.bind(NS)
@@ -543,6 +624,8 @@ export function composer(require, parseLink, createDnsConfigUi) {
         save: '保存', saving: '正在保存…', confirming: '等待确认…',
         notConfirmed: '尚未确认保存结果，写入可能仍会完成。请核对上次读取的状态后再决定是否重试。',
         saved: '已保存。', stillPending: '先前保存尚未返回，暂不允许重试；离开页面不会取消请求。',
+        historyPreviewLabel: '历史消息与队列按需懒加载标题',
+        historyPreviewHelp: '默认关闭：已发送消息与队列仅复用本机已有缓存渲染（零额外请求）。开启后，进入可视区域的未缓存链接将按低并发（≤3）懒加载标题。',
       },
       en: {
         summaryDescription: 'Configure smart fallback public DNS (on by default)',
@@ -557,30 +640,41 @@ export function composer(require, parseLink, createDnsConfigUi) {
         save: 'Save', saving: 'Saving…', confirming: 'Waiting for confirmation…',
         notConfirmed: 'The save could not be confirmed and may still complete. Review the last-read setting before retrying.',
         saved: 'Saved.', stillPending: 'The previous save has not returned; retries are blocked. Leaving the page does not cancel the request.',
+        historyPreviewLabel: 'Lazy-load titles in sent messages & queue',
+        historyPreviewHelp: 'Off by default: sent messages and queue reuse local cached titles only (zero network requests). When enabled, uncached links entering the viewport lazy-fetch titles at concurrency <= 3.',
       },
     }), 'link-preview: DNS config locale')
 
-    const titleCache = new Map()
+    const titleStore = typeof createTitleStore === 'function'
+      ? createTitleStore({ isFeishuKind: kind => FEISHU_KINDS.has(kind), publicTtlMs: PUBLIC_CACHE_TTL_MS, feishuTtlMs: FEISHU_CACHE_TTL_MS, maxEntries: CLIENT_CACHE_MAX })
+      : null
+    const fallbackMap = new Map()
     let cacheEpoch = 0
     function clearTitleCache() {
       cacheEpoch++
-      titleCache.clear()
+      if (titleStore) titleStore.clear()
+      else fallbackMap.clear()
     }
     function cacheKey(url, lang = currentLang()) {
       return parseLink(url)?.kind === 'wiki_space' && lang === 'en' ? `${url}#lang=en` : url
     }
     function cachedTitle(url) {
       const key = cacheKey(url)
-      const entry = titleCache.get(key)
+      if (titleStore) return titleStore.get(key)
+      const entry = fallbackMap.get(key)
       if (!entry) return ''
       if (entry.expiresAt <= Date.now()) {
-        titleCache.delete(key)
+        fallbackMap.delete(key)
         return ''
       }
-      titleCache.delete(key)
-      titleCache.set(key, entry)
+      fallbackMap.delete(key)
+      fallbackMap.set(key, entry)
       return entry.title
     }
+    const titleStoreView = titleStore
+      ? { get: url => titleStore.get(cacheKey(url)), subscribe: titleStore.subscribe }
+      : { get: cachedTitle, subscribe: () => () => {} }
+
     async function readTitleCached(url, signal) {
       const lang = currentLang()
       const key = cacheKey(url, lang)
@@ -588,14 +682,24 @@ export function composer(require, parseLink, createDnsConfigUi) {
       if (cached) return cached
       const epoch = cacheEpoch
       const title = await readTitle(url, signal, lang)
-      if (title && !signal.aborted && epoch === cacheEpoch) {
+      if (title && !signal?.aborted && epoch === cacheEpoch) {
         const kind = parseLink(url)?.kind
-        const ttl = FEISHU_KINDS.has(kind) ? FEISHU_CACHE_TTL_MS : PUBLIC_CACHE_TTL_MS
-        titleCache.delete(key)
-        titleCache.set(key, { title, expiresAt: Date.now() + ttl })
-        if (titleCache.size > CLIENT_CACHE_MAX) titleCache.delete(titleCache.keys().next().value)
+        if (titleStore) {
+          titleStore.set(key, title, kind)
+        } else {
+          const ttl = FEISHU_KINDS.has(kind) ? FEISHU_CACHE_TTL_MS : PUBLIC_CACHE_TTL_MS
+          fallbackMap.delete(key)
+          fallbackMap.set(key, { title, expiresAt: Date.now() + ttl })
+          if (fallbackMap.size > CLIENT_CACHE_MAX) fallbackMap.delete(fallbackMap.keys().next().value)
+        }
       }
       return title
+    }
+
+    let historyEnabled = false
+    const configSubscribers = new Set()
+    const notifyConfigSubscribers = () => {
+      for (const listener of [...configSubscribers]) listener()
     }
 
     // The bundle page does not supply a row form. Follow the same Host namespace
@@ -605,18 +709,77 @@ export function composer(require, parseLink, createDnsConfigUi) {
       const forms = settingsCtx.get('configForms')
       const store = createDnsConfigStore({ form: forms.get('inline-link-preview') })
       let lastDnsFallback = store.getSnapshot().host.kind === 'ready' ? store.getSnapshot().host.value : undefined
+      historyEnabled = Boolean(store.getSettings?.().values?.historyMessagePreview)
+      notifyConfigSubscribers()
       const stopSyncCache = store.subscribe(() => {
         const { host } = store.getSnapshot()
         if (host.kind !== 'ready') return
         if (lastDnsFallback !== undefined && host.value !== lastDnsFallback) clearTitleCache()
         lastDnsFallback = host.value
       })
-      settingsCtx.effect(() => () => { stopSyncCache(); store.dispose() }, 'link-preview: settings state')
+      const stopSyncSettings = store.subscribeSettings?.(() => {
+        const nextHistory = Boolean(store.getSettings?.().values?.historyMessagePreview)
+        if (nextHistory !== historyEnabled) {
+          historyEnabled = nextHistory
+          notifyConfigSubscribers()
+        }
+      })
+      settingsCtx.effect(() => () => {
+        stopSyncCache()
+        stopSyncSettings?.()
+        store.dispose()
+        historyEnabled = false
+        notifyConfigSubscribers()
+      }, 'link-preview: settings state')
       settingsCtx.effect(() => forms.whileServed(['inline-link-preview'], () =>
         settingsCtx.slots.inject('plugins.bundle.config', () => settingsCtx.slots.register({
           name: 'plugins.bundle.config', key: 'dsh-inline-link-preview', locale: DNS_NS,
         }, props => React.createElement(ConfigSlot, { ...props, store })))), 'link-preview: plugin settings')
     })
+
+    if (typeof createLinkUserText === 'function' && typeof createLazyPreviewQueue === 'function') {
+      ctx.inject(['uiConversation'], uiCtx => {
+        const uiConv = uiCtx.get('uiConversation')
+        if (!uiConv?.userText?.register || !uiCtx.slots) return
+        const userText = createLinkUserText(require, parseLink)
+        const observer = userText.createSharedViewportObserver()
+        const lazyQueue = createLazyPreviewQueue({
+          readTitle: url => readTitleCached(url, undefined),
+          titleStore: titleStoreView,
+          parseLink,
+          concurrency: 3,
+        })
+        const rule = userText.createLinkUserTextRule({
+          sourceId: SOURCE,
+          URL_TOKEN_RE,
+          trimMatchedUrl,
+          computeExcludedRanges,
+        })
+        const LinkUserTextNode = userText.createLinkUserTextNode({
+          titleStore: titleStoreView,
+          lazyQueue,
+          observer,
+          getHistoryPreviewEnabled: () => historyEnabled,
+          configStore: {
+            subscribe(listener) {
+              configSubscribers.add(listener)
+              return () => configSubscribers.delete(listener)
+            },
+          },
+          getLabels: () => ({ copyUrl: t('copyUrl'), copied: t('copied'), openLink: t('openLink') }),
+        })
+        uiCtx.effect(() => () => {
+          lazyQueue.dispose()
+          observer.disconnect()
+        }, 'link-preview: user-text cleanup')
+        uiCtx.effect(() => uiConv.userText.register(rule), 'link-preview: user-text rule')
+        uiCtx.effect(() => uiCtx.slots.inject('conversation.user.text.node', () => uiCtx.slots.register({
+          name: 'conversation.user.text.node',
+          key: SOURCE,
+          priority: 100,
+        }, LinkUserTextNode)), 'link-preview: user-text node')
+      })
+    }
 
     ctx.effect(() => {
       const unregister = ctx.get('inputTriggers').registerSource(source)
@@ -628,13 +791,22 @@ export function composer(require, parseLink, createDnsConfigUi) {
 
     function PasteScope({ sessionId, inputActions }) {
       const marker = React.useRef(null)
+      const hasState = typeof React.useState === 'function'
+      const [batchBanner, setBatchBanner] = hasState ? React.useState(null) : [null, () => {}]
       React.useEffect(() => {
         const binding = sessions.binding(sessionId)
         const card = marker.current?.closest('[data-composer-card]')
         if (!binding || !card || !inputActions) return
         const input = ctx.get('conversation').input.for(binding.ctx)
         let pending
-        const cancel = () => { pending?.abort(); pending = undefined }
+        let announcedLoading = false
+        const clearBanner = () => { if (hasState) setBatchBanner(null) }
+        const cancel = () => {
+          pending?.abort()
+          pending = undefined
+          announcedLoading = false
+          clearBanner()
+        }
         function paste(event) {
           cancel()
           const editor = event.target?.closest?.('[data-composer-input][contenteditable="true"]')
@@ -647,6 +819,36 @@ export function composer(require, parseLink, createDnsConfigUi) {
           const result = pasteLink(data.getData('text/plain'), {
             session: binding.ctx, actions: inputActions, current, cachedTitle, readTitle: readTitleCached,
             unavailable: kind => input.notify('error', t(kind === 'mixed' ? 'mixed' : FEISHU_KINDS.has(kind) ? 'document' : 'publicPage')),
+            onProgress(info) {
+              if (!announcedLoading && info?.total >= 2) {
+                announcedLoading = true
+                input.notify('info', t('batchLoading').replace('{n}', String(info.total)))
+              }
+              if (hasState) setBatchBanner({ kind: 'loading', ...info })
+            },
+            onBatchSettled(info) {
+              if (!info?.failed) {
+                clearBanner()
+                return
+              }
+              if (info.partial) {
+                input.notify('info', t('batchPartial').replace('{ok}', String(info.resolved)).replace('{fail}', String(info.failed)))
+              }
+              if (hasState && typeof info.retry === 'function') {
+                setBatchBanner({
+                  kind: 'retry',
+                  failed: info.failed,
+                  runRetry() {
+                    const retryCtrl = new AbortController()
+                    pending = retryCtrl
+                    clearBanner()
+                    Promise.resolve(info.retry(retryCtrl.signal))
+                      .finally(() => { if (pending === retryCtrl) pending = undefined })
+                      .catch(() => {})
+                  },
+                })
+              }
+            },
           }, controller.signal)
           if (result === null) return
           event.preventDefault()
@@ -663,7 +865,40 @@ export function composer(require, parseLink, createDnsConfigUi) {
           card.removeEventListener('paste', paste, CAPTURE)
         }
       }, [sessionId, inputActions])
-      return React.createElement('span', { ref: marker, hidden: true, 'aria-hidden': true })
+
+      if (!batchBanner) {
+        return React.createElement('span', { ref: marker, hidden: true, 'aria-hidden': true })
+      }
+      const pillStyle = {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 8,
+        padding: '4px 10px',
+        borderRadius: 999,
+        fontSize: 12,
+        background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        boxShadow: '0 2px 8px rgba(0,0,0,0.08)',
+      }
+      if (batchBanner.kind === 'loading') {
+        return React.createElement('span', { ref: marker, style: pillStyle, role: 'status' },
+          `${t('batchLoading').replace('{n}', String(batchBanner.total))} (${batchBanner.done}/${batchBanner.total})`)
+      }
+      return React.createElement('span', { ref: marker, 'data-link-preview-retry': '1', style: pillStyle },
+        React.createElement('button', {
+          type: 'button',
+          onMouseDown: ev => { ev.preventDefault(); ev.stopPropagation(); batchBanner.runRetry() },
+          style: {
+            border: 'none',
+            background: 'none',
+            padding: 0,
+            color: 'var(--dsw-alias-state-business-primary)',
+            cursor: 'pointer',
+            font: 'inherit',
+            fontWeight: 500,
+          },
+        }, `${t('retry')} (${batchBanner.failed})`))
     }
     ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, id: SOURCE, order: 10 }, PasteScope))
   }

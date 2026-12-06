@@ -1435,3 +1435,31 @@ test('htmlPrefix expands meta charset sniff to 4096 bytes for legacy GBK/GB2312 
   assert.deepEqual(await readPublicJson(page), { ok: true, n: 2 })
 })
 
+import { resolvePublicRedirect } from '../public-fetch.js'
+
+test('resolvePublicRedirect resolves exactly one validated HTTPS redirect without reading response body', async t => {
+  const shortUrl = 'https://b23.tv/DemoCode'
+  const calls = network(t, [
+    { status: 302, headers: { location: 'https://www.bilibili.com/video/BV1N7DCBtEkh?p=1' }, body: 'body should not matter' },
+    { status: 302, headers: { location: 'http://www.bilibili.com/video/BV1N7DCBtEkh' } },
+    { status: 302, headers: { location: 'https://127.0.0.1/video/BV1N7DCBtEkh' } },
+    { status: 200, body: '<html><title>Not a redirect</title></html>' },
+  ])
+  const location = await resolvePublicRedirect(shortUrl, {
+    allowUrl: u => u.href === shortUrl,
+    allowRedirectUrl: u => u.hostname === 'www.bilibili.com',
+  })
+  assert.equal(location, 'https://www.bilibili.com/video/BV1N7DCBtEkh?p=1')
+  assert.equal(calls.http.length, 1)
+  assert.equal(calls.http[0].res.destroyed, true)
+
+  for (let i = 0; i < 3; i++) {
+    await rejected(resolvePublicRedirect(shortUrl, {
+      allowUrl: u => u.href === shortUrl,
+      allowRedirectUrl: u => u.hostname === 'www.bilibili.com',
+    }))
+  }
+  await rejected(resolvePublicRedirect('http://b23.tv/DemoCode', { allowUrl: () => true }))
+})
+
+

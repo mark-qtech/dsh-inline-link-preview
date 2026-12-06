@@ -62,6 +62,35 @@ function queryId(query, watch) {
   return watch ? id : true
 }
 
+/** Recognize b23.tv short video share URLs without performing network I/O. */
+export function parseB23ShortUrl(input) {
+  try {
+    if (!validUrlText(input)) return null
+    const match = /^https:\/\/(?:www\.)?b23\.tv(?::443)?\/([A-Za-z0-9_-]{4,32})\/?(?:\?([^#]*))?(?:#.*)?$/i.exec(input)
+    if (!match || !queryId(match[2], false)) return null
+    const shortId = match[1]
+    return Object.freeze({ shortId, lookupUrl: `https://b23.tv/${shortId}` })
+  } catch {
+    return null
+  }
+}
+
+/** Validate a single-hop Location target resolves strictly to a canonical Bilibili video URL. */
+export function parseBilibiliRedirectTarget(locationHref) {
+  try {
+    if (!validUrlText(locationHref)) return null
+    const match = /^https:\/\/(?:www\.|m\.)?bilibili\.com(?::443)?(\/[^?#]*)(?:\?[^#]*)?(?:#.*)?$/i.exec(locationHref)
+    if (!match) return null
+    const video = /^\/video\/(?:(BV[A-Za-z0-9]{10})|[aA][vV]([1-9]\d{0,11}))\/?$/.exec(match[1])
+    if (!video) return null
+    const id = video[1] ?? (Number.isSafeInteger(Number(video[2])) ? `av${video[2]}` : null)
+    if (!id) return null
+    return parseVideoPage(`https://www.bilibili.com/video/${id}`)
+  } catch {
+    return null
+  }
+}
+
 /** Recognize only supported public HTTPS page shapes; never perform I/O. */
 export function parseVideoPage(input) {
   try {

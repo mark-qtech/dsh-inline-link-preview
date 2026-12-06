@@ -669,3 +669,63 @@ test('readTitle retries busy errors with 200ms/500ms backoff, stops on non-busy 
   assert.equal(manualCb, null)
 })
 
+test('pasteBatch fires delayed (>250ms) progress notifications and supports retrying failed items', async () => {
+  let loadedWithTimers
+  const timers = []
+  const clientCode = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(clientCode, {
+    window: { __ModuleLoader__: { load(mod) { loadedWithTimers = mod.factory(() => ({})) } } },
+    URL,
+    AbortController,
+    AbortSignal,
+    setTimeout(fn, ms) {
+      const t = { fn, ms, cleared: false, unref() {} }
+      timers.push(t)
+      return t
+    },
+    clearTimeout(t) { if (t) t.cleared = true },
+  })
+
+  const gates = [Promise.withResolvers(), Promise.withResolvers()]
+  let failSecond = true
+  const progressEvents = []
+  let settledInfo = null
+  const { s, api } = actionsFor('', 0)
+  api.readTitle = async lookup => {
+    if (lookup.endsWith('/one')) return await gates[0].promise
+    const res = await gates[1].promise
+    return failSecond ? '' : res
+  }
+  api.onProgress = info => progressEvents.push(info)
+  api.onBatchSettled = info => { settledInfo = info }
+
+  const pending = loadedWithTimers.pasteLink('https://example.com/one\nhttps://example.com/two', api, signal())
+  await new Promise(setImmediate)
+  // Simulate 250ms elapsed while requests are still in flight.
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].ms, 250)
+  timers[0].fn()
+  assert.deepEqual({ ...progressEvents[0] }, { phase: 'loading', done: 0, total: 2 })
+
+  gates[0].resolve('Title One')
+  gates[1].resolve('Ignored')
+  await new Promise(setImmediate)
+  assert.equal(await pending, true)
+  assert.equal(timers[0].cleared, true)
+  assert.equal(settledInfo.partial, true)
+  assert.equal(settledInfo.resolved, 1)
+  assert.equal(settledInfo.failed, 1)
+  assert.equal(typeof settledInfo.retry, 'function')
+
+  // Retry succeeds when the second URL recovers cleanly without editing the draft.
+  failSecond = false
+  gates[1] = Promise.withResolvers()
+  gates[1].resolve('Title Two')
+  const retryOk = await settledInfo.retry(signal())
+  assert.equal(retryOk, true)
+  assert.equal(settledInfo.failed, 0)
+  assert.equal(s.chips.length, 2)
+  assert.deepEqual(s.chips.map(c => c.reference.label), ['Title One', 'Title Two'])
+})
+
+

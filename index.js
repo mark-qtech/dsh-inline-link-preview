@@ -5,9 +5,9 @@ import path from 'node:path'
 import { runFeishuProcess } from './feishu-process.js'
 import z from '@deepseek-ai/schemastery'
 import { parseLink } from './link-policy.js'
-import { createDnsCache, createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson } from './public-fetch.js'
+import { createDnsCache, createPublicBudget, isPublicPageUrl, readPublicHtml, readPublicJson, resolvePublicRedirect } from './public-fetch.js'
 import { parseNpmPage, extractNpmTitle } from './npm-adapter.js'
-import { parseVideoPage, extractVideoTitle } from './video-adapter.js'
+import { parseB23ShortUrl, parseBilibiliRedirectTarget, parseVideoPage, extractVideoTitle } from './video-adapter.js'
 import { parseWebAdapter, extractWebAdapterTitle } from './web-adapter.js'
 import { extractPageTitle } from './title.js'
 
@@ -30,6 +30,7 @@ export const inject = ['webServer', 'connection']
 // Defaulting to true helps fake-IP networks work out of the box without overwriting explicit choices.
 export const Config = z.object({
   cloudflareDnsFallback: z.boolean().default(true).volatile(),
+  historyMessagePreview: z.boolean().default(false).volatile(),
 })
 const FEISHU_KINDS = new Set([
   'docx', 'wiki', 'wiki_space', 'minutes', 'doc', 'sheets', 'base', 'slides', 'mindnote', 'file', 'folder', 'task', 'tasklist',
@@ -326,7 +327,7 @@ async function inspectFeishu(url, signal, { lang } = {}) {
 // Per plugin activation, title-only in-memory cache. The public branch gets no lark-cli identity,
 // browser state, DSH request headers or fallback that renders/executes the target page.
 export function createMetadataLookup({
-  inspectDocument = inspectFeishu, readHtml = readPublicHtml, readJson = readPublicJson, publicDnsFallback = false,
+  inspectDocument = inspectFeishu, readHtml = readPublicHtml, readJson = readPublicJson, resolveRedirect = resolvePublicRedirect, publicDnsFallback = false,
 } = {}) {
   const cache = new Map(), inflight = new Map(), verifiedNpm = new Map(), verifiedVideos = new Map(), verifiedWeb = new Map()
   const dnsCache = createDnsCache()
@@ -416,7 +417,8 @@ export function createMetadataLookup({
       const allowUrl = url => allowedHop(target.kind, url)
       const npm = target.kind === 'web' ? parseNpmPage(target.ref) : null
       const video = target.kind === 'web' ? parseVideoPage(target.ref) : null
-      const webAdapter = target.kind === 'web' && !npm && !video ? parseWebAdapter(target.ref) : null
+      const b23 = target.kind === 'web' && !npm && !video ? parseB23ShortUrl(target.ref) : null
+      const webAdapter = target.kind === 'web' && !npm && !video && !b23 ? parseWebAdapter(target.ref) : null
       if (npm) {
         // Query/fragment variants can identify the same package and version. Reuse
         // only a previously verified registry result; HTML fallback stays page-specific.
@@ -444,8 +446,9 @@ export function createMetadataLookup({
         }
         if (verified) verifiedWeb.delete(webAdapter.metadataUrl)
       }
-      const signal = npm || video || webAdapter ? AbortSignal.any([job.controller.signal, AbortSignal.timeout(ADAPTER_TIMEOUT_MS)]) : job.controller.signal
-      const budget = npm || video || webAdapter ? createPublicBudget() : undefined
+      const hasAdapter = Boolean(npm || video || b23 || webAdapter)
+      const signal = hasAdapter ? AbortSignal.any([job.controller.signal, AbortSignal.timeout(ADAPTER_TIMEOUT_MS)]) : job.controller.signal
+      const budget = hasAdapter ? createPublicBudget() : undefined
       if (npm) {
         try {
           // Registry identity is constructed from validated components, never from page metadata.
@@ -492,6 +495,35 @@ export function createMetadataLookup({
         }
         signal.throwIfAborted()
       }
+      if (b23) {
+        const locationHref = await resolveRedirect(b23.lookupUrl, {
+          allowUrl: url => url.href === b23.lookupUrl,
+          allowRedirectUrl: url => isPublicPageUrl(url) && /^(?:www\.|m\.)?bilibili\.com$/i.test(url.hostname),
+          publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache,
+        })
+        signal.throwIfAborted()
+        const resolvedVideo = parseBilibiliRedirectTarget(locationHref)
+        if (!resolvedVideo) throw Error('unsupported b23 target')
+        const verified = verifiedVideos.get(resolvedVideo.metadataUrl)
+        if (verified?.expiresAt > Date.now()) {
+          job.cacheExpiresAt = verified.expiresAt
+          return verified.title
+        }
+        if (verified) verifiedVideos.delete(resolvedVideo.metadataUrl)
+        const data = await readJson(resolvedVideo.metadataUrl, {
+          allowUrl: url => url.href === resolvedVideo.metadataUrl,
+          publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache,
+        })
+        signal.throwIfAborted()
+        const title = extractVideoTitle(resolvedVideo, data)
+        signal.throwIfAborted()
+        if (!title) throw Error('invalid b23 video metadata')
+        const expiresAt = Date.now() + CACHE_TTL_MS
+        verifiedVideos.set(resolvedVideo.metadataUrl, { title, expiresAt })
+        job.cacheExpiresAt = expiresAt
+        if (verifiedVideos.size > MAX_CACHE_ENTRIES) verifiedVideos.delete(verifiedVideos.keys().next().value)
+        return title
+      }
       if (webAdapter) {
         try {
           let title = null
@@ -528,7 +560,9 @@ export function createMetadataLookup({
         allowUrl, publicDnsFallback: jobPublicDnsFallback, signal, budget, dnsCache, stopAfterHead: target.kind !== 'wechat',
       })
       signal.throwIfAborted()
-      return extractPageTitle(page.html, parseLink(String(page.url))?.kind ?? target.kind, page.contentType)
+      let hostname = ''
+      try { hostname = new URL(String(page.url)).hostname } catch {}
+      return extractPageTitle(page.html, parseLink(String(page.url))?.kind ?? target.kind, page.contentType, hostname)
     }).then(title => {
       job.controller.signal.throwIfAborted()
       const label = safeLabel(title)

@@ -1289,12 +1289,69 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.5.1, engines.dsh <0.2.4-0, and excludes test/build artifacts from files', () => {
+test('package.json declares 0.6.0, engines.dsh <0.2.4-0, and excludes test/build artifacts from files', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.5.1')
+  assert.equal(pkg.version, '0.6.0')
   assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
   assert.equal(pkg.files.includes('client.js'), true)
+  assert.equal(pkg.files.includes('user-text.js'), true)
 })
+
+test('createMetadataLookup routes b23.tv single-hop redirects into verified Bilibili JSON and fails closed on non-Bilibili targets', async () => {
+  const redirects = []
+  const jsonCalls = []
+  let htmlCalled = false
+  const lookup = createMetadataLookup({
+    async resolveRedirect(url, options) {
+      redirects.push(url)
+      assert.equal(options.allowUrl(new URL(url)), true)
+      assert.equal(options.allowRedirectUrl(new URL('https://www.bilibili.com/video/BV1N7DCBtEkh')), true)
+      assert.equal(options.allowRedirectUrl(new URL('https://evil.example/video/BV1N7DCBtEkh')), false)
+      if (url.endsWith('/Good123')) return 'https://www.bilibili.com/video/BV1N7DCBtEkh/?share_source=copy_android#frag'
+      return 'https://bilibili.com/read/cv123456'
+    },
+    async readJson(url, options) {
+      jsonCalls.push(url)
+      assert.equal(url, 'https://api.bilibili.com/x/web-interface/view?bvid=BV1N7DCBtEkh')
+      assert.equal(options.allowUrl(new URL(url)), true)
+      return { code: 0, data: { bvid: 'BV1N7DCBtEkh', title: 'B23 短链视频标题' } }
+    },
+    async readHtml() {
+      htmlCalled = true
+      throw Error('should not fall back to generic HTML for b23.tv')
+    },
+  })
+
+  const okRes = await lookup(parseLink('https://b23.tv/Good123?buvid=abc#share'))
+  assert.deepEqual(okRes, { ok: true, kind: 'web', title: 'B23 短链视频标题' })
+  assert.deepEqual(redirects, ['https://b23.tv/Good123'])
+  assert.deepEqual(jsonCalls, ['https://api.bilibili.com/x/web-interface/view?bvid=BV1N7DCBtEkh'])
+
+  // Verified video cache is shared with direct bilibili.com link!
+  assert.deepEqual(await lookup(parseLink('https://www.bilibili.com/video/BV1N7DCBtEkh')), {
+    ok: true, kind: 'web', title: 'B23 短链视频标题',
+  })
+  assert.equal(jsonCalls.length, 1)
+
+  // Unsupported b23 target fails closed without falling back to HTML.
+  assert.deepEqual(await lookup(parseLink('https://b23.tv/Read123')), { ok: false, error: 'unavailable' })
+  assert.equal(htmlCalled, false)
+})
+
+test('createMetadataLookup strips known site suffixes on generic web HTML based on resolved hostname', async () => {
+  const lookup = createMetadataLookup({
+    async readHtml(url) {
+      return {
+        url,
+        contentType: 'text/html',
+        html: '<html><head><title>深入浅出 React 19 编译器原理 - 掘金</title></head></html>',
+      }
+    },
+  })
+  const res = await lookup(parseLink('https://juejin.cn/post/7123456789012345678'))
+  assert.deepEqual(res, { ok: true, kind: 'web', title: '深入浅出 React 19 编译器原理' })
+})
+
 

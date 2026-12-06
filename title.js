@@ -353,10 +353,46 @@ function* pageParts(html) {
   }
 }
 
+const SITE_SUFFIX_RULES = [
+  ['zhihu.com', /\s*[|｜–—-]\s*知乎(?:专栏)?$/u],
+  ['juejin.cn', /\s*[|｜–—-]\s*掘金$/u],
+  ['bilibili.com', /\s*[_-]\s*哔哩哔哩(?:_bilibili)?$/iu],
+  ['csdn.net', /\s*[|｜_–—-]\s*CSDN博客$/iu],
+  ['sspai.com', /\s*[|｜–—-]\s*少数派$/u],
+  ['cnblogs.com', /\s*[|｜–—-]\s*博客园$/u],
+  ['oschina.net', /\s*[|｜–—-]\s*OSCHINA(?:\s*[|｜–—-]\s*中文开源技术交流社区)?$/iu],
+  ['ithome.com', /\s*[|｜–—-]\s*IT之家$/iu],
+  ['gitee.com', /\s*[|｜–—-]\s*Gitee(?:\.com)?$/iu],
+  ['v2ex.com', /\s*[|｜–—-]\s*V2EX$/iu],
+  ['segmentfault.com', /\s*[|｜–—-]\s*SegmentFault\s*思否$/iu],
+  ['news.ycombinator.com', /\s*[|｜]\s*Hacker News$/i],
+  ['stackoverflow.com', /\s*[–—-]\s*Stack Overflow$/i],
+  ['developer.mozilla.org', /\s*[|｜–—-]\s*MDN(?: Web Docs)?$/i],
+  ['medium.com', /\s*[|｜–—-]\s*Medium$/i],
+]
+
+function hostMatchesDomain(host, domain) {
+  return host === domain || host.endsWith('.' + domain)
+}
+
+export function stripKnownSiteSuffix(title, hostname = '') {
+  if (typeof title !== 'string' || !title) return ''
+  if (typeof hostname !== 'string' || !hostname) return title
+  const host = hostname.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
+  if (!host) return title
+  for (const [domain, pattern] of SITE_SUFFIX_RULES) {
+    if (!hostMatchesDomain(host, domain)) continue
+    const stripped = title.replace(pattern, '').trim()
+    if (stripped !== title && Array.from(stripped).length >= 4) return stripped
+    return title
+  }
+  return title
+}
+
 /** Extract static HTML metadata only; XHTML needs an XML parser and is refused.
  * The two-argument form treats input as HTML for compatibility. Network callers
  * must supply the trusted transport's canonical MIME essence as contentType. */
-export function extractPageTitle(html, kind, contentType = 'text/html') {
+export function extractPageTitle(html, kind, contentType = 'text/html', hostname = '') {
   if (typeof html !== 'string' || !['github', 'wechat', 'web'].includes(kind) || contentType !== 'text/html') return ''
   let og = '', document = '', twitter = '', standard = '', article = '', heading = null, uncertainInert = false
   for (const part of pageParts(html.slice(0, MAX_HTML))) {
@@ -412,5 +448,6 @@ export function extractPageTitle(html, kind, contentType = 'text/html') {
   // Unmarked headings can be hidden, navigation or login content. This metadata
   // scanner cannot establish visibility or page intent, so only WeChat's explicit
   // article marker is trusted as a heading source.
-  return article || og || document || twitter || standard
+  const rawResult = article || og || document || twitter || standard
+  return kind === 'web' && rawResult && hostname ? stripKnownSiteSuffix(rawResult, hostname) : rawResult
 }

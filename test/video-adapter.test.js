@@ -293,3 +293,42 @@ test('fail closed on proxies that throw during structural checks', () => {
   for (const data of [bad, proxy]) assert.equal(extractVideoTitle(ytPage, data), null)
   assert.equal(extractVideoTitle(bvPage, { code: 0, data: bad }), null)
 })
+
+import { parseB23ShortUrl, parseBilibiliRedirectTarget } from '../video-adapter.js'
+
+test('parseB23ShortUrl and parseBilibiliRedirectTarget validate b23.tv short URLs and canonical Bilibili redirect targets', () => {
+  assert.deepEqual(parseB23ShortUrl('https://b23.tv/AbCd123?buvid=1#top'), {
+    shortId: 'AbCd123',
+    lookupUrl: 'https://b23.tv/AbCd123',
+  })
+  assert.deepEqual(parseB23ShortUrl('https://www.b23.tv:443/xyz_987/'), {
+    shortId: 'xyz_987',
+    lookupUrl: 'https://b23.tv/xyz_987',
+  })
+  for (const badShort of [
+    'http://b23.tv/AbCd123',
+    'https://b23.tv/',
+    'https://b23.tv/a/b',
+    'https://b23.tv/..',
+    'https://evil.b23.tv/AbCd123',
+    'https://b23.tv:8443/AbCd123',
+  ]) {
+    assert.equal(parseB23ShortUrl(badShort), null, badShort)
+  }
+
+  assert.deepEqual(parseBilibiliRedirectTarget('https://www.bilibili.com/video/BV1N7DCBtEkh/?share_source=copy_android&buvid=1#frag'), bvPage)
+  assert.deepEqual(parseBilibiliRedirectTarget('https://m.bilibili.com/video/av123456?p=1'), {
+    provider: 'bilibili',
+    id: 'av123456',
+    metadataUrl: 'https://api.bilibili.com/x/web-interface/view?aid=123456',
+  })
+  for (const badTarget of [
+    'http://www.bilibili.com/video/BV1N7DCBtEkh',
+    'https://www.bilibili.com/read/cv123',
+    'https://live.bilibili.com/video/BV1N7DCBtEkh',
+    'https://evil.invalid/video/BV1N7DCBtEkh',
+    'https://www.bilibili.com/video/BV1N7DCBtEkh\n',
+  ]) {
+    assert.equal(parseBilibiliRedirectTarget(badTarget), null, badTarget)
+  }
+})

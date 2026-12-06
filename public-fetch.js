@@ -1178,7 +1178,7 @@ function normalizeFallbackMode(value) {
   return false
 }
 
-async function readChain(url, allowUrl, resolver, signal, publicDnsFallback, mode, budget, track, cacheState, stopAfterHead = false) {
+async function readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publicDnsFallback, mode, budget, track, cacheState, stopAfterHead = false) {
   const fallbackMode = normalizeFallbackMode(publicDnsFallback)
   const accept = mode === 'json' ? 'application/json' : 'text/html, application/xhtml+xml'
   for (let hop = 0; ; hop++) {
@@ -1202,6 +1202,12 @@ async function readChain(url, allowUrl, resolver, signal, publicDnsFallback, mod
     try {
       signal.throwIfAborted()
       if (budget.left < 0) throw unavailable()
+      if (mode === 'redirect') {
+        if (!REDIRECT.has(res.statusCode)) throw unavailable()
+        const next = checkedUrl(header(res, 'location'), url, allowRedirectUrl ?? allowUrl)
+        if (next.protocol !== 'https:') throw unavailable()
+        return next.href
+      }
       if (REDIRECT.has(res.statusCode)) {
         if (mode === 'json' || hop >= MAX_REDIRECTS) throw unavailable()
         const next = checkedUrl(header(res, 'location'), url, allowUrl)
@@ -1233,7 +1239,7 @@ async function readPublic(input, options, mode) {
   const track = promise => { activity.push(promise); return promise }
   let resolver, timer, signal, abortListener, callerSignal, work, expired = false
   try {
-    const { allowUrl, publicDnsFallback = false, signal: requestedSignal, budget: token, dnsCache, stopAfterHead = false } = options
+    const { allowUrl, allowRedirectUrl, publicDnsFallback = false, signal: requestedSignal, budget: token, dnsCache, stopAfterHead = false } = options
     callerSignal = requestedSignal
     const budget = token === undefined ? { left: MAX_WIRE } : budgetStates.get(token)
     const cacheState = dnsCache === undefined ? undefined : dnsCacheStates.get(dnsCache)
@@ -1241,14 +1247,14 @@ async function readPublic(input, options, mode) {
     signal = callerSignal ? AbortSignal.any([control.signal, callerSignal]) : control.signal
     signal.throwIfAborted()
     const url = checkedUrl(input, undefined, allowUrl)
-    if (mode === 'json' && url.protocol !== 'https:') throw unavailable()
+    if ((mode === 'json' || mode === 'redirect') && url.protocol !== 'https:') throw unavailable()
     resolver = new dns.Resolver({ timeout: 3_000, tries: 1 })
     const deadline = new Promise((_, reject) => { timer = setTimeout(() => { expired = true; reject(unavailable()) }, TOTAL_MS) })
     const aborted = new Promise((_, reject) => {
       abortListener = () => reject(unavailable())
       signal.addEventListener('abort', abortListener, { once: true })
     })
-    work = readChain(url, allowUrl, resolver, signal, publicDnsFallback, mode, budget, track, cacheState, stopAfterHead)
+    work = readChain(url, allowUrl, allowRedirectUrl, resolver, signal, publicDnsFallback, mode, budget, track, cacheState, stopAfterHead)
     return await Promise.race([work, deadline, aborted])
   } catch {
     throw unavailable() // never propagate remote text, addresses, paths or DNS/HTTP/TLS error details
@@ -1279,4 +1285,9 @@ export function readPublicHtml(input, options = {}) {
 /** Anonymous, bounded HTTPS JSON without redirects; callers restrict their allowed fixed origin and path. */
 export function readPublicJson(input, options = {}) {
   return readPublic(input, options, 'json')
+}
+
+/** Resolve at most one HTTPS redirect hop without reading any body bytes. */
+export function resolvePublicRedirect(input, options = {}) {
+  return readPublic(input, options, 'redirect')
 }

@@ -568,3 +568,26 @@ test('frameset insertion modes fail closed without affecting ignored decoys', ()
   ]) assert.equal(extractPageTitle(before + markup, 'web'), '', markup)
   assert.equal(extractPageTitle(`${before}<body><!-- <frameset> --><template><frameset></frameset></template></body>`, 'web'), 'Actual headline')
 })
+
+import { stripKnownSiteSuffix } from '../title.js'
+
+test('stripKnownSiteSuffix cleans redundant brand suffixes on known domains while preserving short stems and package identities', () => {
+  assert.equal(stripKnownSiteSuffix('如何评价 DeepSeek-R1 模型 - 知乎', 'www.zhihu.com'), '如何评价 DeepSeek-R1 模型')
+  assert.equal(stripKnownSiteSuffix('深入分析专栏 - 知乎专栏', 'zhuanlan.zhihu.com'), '深入分析专栏')
+  assert.equal(stripKnownSiteSuffix('前端工程化实践 - 掘金', 'juejin.cn'), '前端工程化实践')
+  assert.equal(stripKnownSiteSuffix('高性能异步编程_哔哩哔哩_bilibili', 'www.bilibili.com'), '高性能异步编程')
+  assert.equal(stripKnownSiteSuffix('Vue3 源码解析 - CSDN博客', 'blog.csdn.net'), 'Vue3 源码解析')
+  assert.equal(stripKnownSiteSuffix('高效笔记工作流 - 少数派', 'sspai.com'), '高效笔记工作流')
+  assert.equal(stripKnownSiteSuffix('Show HN: Local Preview | Hacker News', 'news.ycombinator.com'), 'Show HN: Local Preview')
+  assert.equal(stripKnownSiteSuffix('Array.prototype.map() - JavaScript | MDN', 'developer.mozilla.org'), 'Array.prototype.map() - JavaScript')
+  // Short remaining stem (< 4 chars) stays intact.
+  assert.equal(stripKnownSiteSuffix('AI - 知乎', 'www.zhihu.com'), 'AI - 知乎')
+  // Unlisted domains and package/repo identities stay intact.
+  assert.equal(stripKnownSiteSuffix('pkg@1.0.0 - npm', 'www.npmjs.com'), 'pkg@1.0.0 - npm')
+  assert.equal(stripKnownSiteSuffix('Some Title - 知乎', 'example.org'), 'Some Title - 知乎')
+  // Integrated with extractPageTitle when hostname is supplied on kind=web.
+  assert.equal(
+    extractPageTitle('<head><title>现代 Rust 异步原理 - 少数派</title></head>', 'web', 'text/html', 'sspai.com'),
+    '现代 Rust 异步原理',
+  )
+})
