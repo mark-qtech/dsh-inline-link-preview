@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { IncomingMessage, ServerResponse, createServer, get as httpGet } from 'node:http'
 import { EventEmitter, once } from 'node:events'
 import test from 'node:test'
@@ -1289,15 +1289,26 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.7.3, engines.dsh <0.2.4-0, and includes M3 modular runtime files and showcase assets', () => {
+test('package.json declares 0.7.4, engines.dsh <0.2.4-0, and includes runtime files, bilingual README, and showcase screenshots', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.7.3')
+  assert.equal(pkg.version, '0.7.4')
   assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
-  for (const required of ['client.js', 'user-text.js', 'recent-links.js', 'cli-process.js', 'net/*.js', 'adapters/*.js', 'assets/*.png']) {
+  for (const required of ['client.js', 'user-text.js', 'recent-links.js', 'cli-process.js', 'net/*.js', 'adapters/*.js', 'assets/*.png', 'screenshots.json', 'README.en.md']) {
     assert.equal(pkg.files.includes(required), true, required)
   }
+
+  const shots = JSON.parse(readFileSync(new URL('../screenshots.json', import.meta.url), 'utf8'))
+  assert.equal(Array.isArray(shots), true)
+  assert.equal(shots.length, 3)
+  for (const rel of shots) {
+    assert.equal(existsSync(new URL(`../${rel}`, import.meta.url)), true, rel)
+  }
+
+  const readmeEn = readFileSync(new URL('../README.en.md', import.meta.url), 'utf8')
+  const cjkCount = (readmeEn.match(/[\u4e00-\u9fff]/g) || []).length
+  assert.ok(cjkCount / Math.max(readmeEn.length, 1) < 0.03, `README.en.md CJK ratio too high: ${cjkCount}/${readmeEn.length}`)
 })
 
 test('createMetadataLookup routes b23.tv single-hop redirects into verified Bilibili JSON and fails closed on non-Bilibili targets', async () => {

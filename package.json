@@ -1,7 +1,7 @@
 {
   "name": "dsh-inline-link-preview",
-  "version": "0.7.3",
-  "description": "Turn long URLs into clean 'icon + title' chips in the DeepSeek Harness composer and sent messages, plus instant @ recent-link reuse—while copying and sending always keep the original URLs (never attaches page body). Supports Feishu/Lark, WeChat, Bilibili (incl. b23.tv), GitHub, YouTube, arXiv, ModelScope, OpenReview, and 20+ sites.",
+  "version": "0.7.4",
+  "description": "Turn long URLs into clean 'icon + title' chips in DeepSeek Harness composer, sent messages, and send queue, plus @ 0ms recent-link reuse—while copying and sending always keep raw URLs (zero page text injected). Supports Feishu/Lark, WeChat, Bilibili, GitHub, YouTube, arXiv, ModelScope, OpenReview, and public web pages.",
   "license": "MIT",
   "author": "dsh-inline-link-preview contributors",
   "repository": {
@@ -12,7 +12,26 @@
   "bugs": {
     "url": "https://github.com/mark-qtech/dsh-inline-link-preview/issues"
   },
-  "keywords": ["deepseek-harness", "dsh-plugin", "link-preview", "composer", "feishu", "lark", "github", "bilibili", "modelscope", "openreview", "npm", "wechat"],
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "link-preview",
+    "url-preview",
+    "composer",
+    "ui",
+    "productivity",
+    "feishu",
+    "lark",
+    "github",
+    "bilibili",
+    "wechat",
+    "arxiv",
+    "youtube",
+    "huggingface",
+    "modelscope",
+    "openreview",
+    "npm"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22",
@@ -57,8 +76,10 @@
     "locale/*.json",
     "icon.svg",
     "assets/*.png",
+    "screenshots.json",
     "docs/GUIDE.md",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "dsh": {

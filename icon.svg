@@ -1,6 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Inline link preview">
-  <rect width="64" height="64" rx="14" fill="#3370ff"/>
-  <path d="M20 15h16l10 10v24H20z" fill="none" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M36 15v10h10" fill="none" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M26 32h14M26 38h12M26 44h9" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+  <rect width="64" height="64" rx="14" fill="#2563eb"/>
+  <rect x="8" y="16" width="48" height="32" rx="9" fill="#ffffff"/>
+  <g transform="translate(20.5,32) rotate(-45)" fill="none" stroke="#2563eb" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M-2 -3.6h-3.6a3.6 3.6 0 0 0 0 7.2h3.6"/>
+    <path d="M2 -3.6h3.6a3.6 3.6 0 0 1 0 7.2h-3.6"/>
+    <line x1="-3.4" y1="0" x2="3.4" y2="0"/>
+  </g>
+  <line x1="33" y1="27.5" x2="49" y2="27.5" stroke="#1e40af" stroke-width="4" stroke-linecap="round"/>
+  <line x1="33" y1="36.5" x2="44.5" y2="36.5" stroke="#60a5fa" stroke-width="3.6" stroke-linecap="round"/>
 </svg>

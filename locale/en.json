@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Inline link previews",
-    "description": "Turn long URLs into clean 'icon + title' chips: paste one or many links to preview titles in place, click or right-click sent-message links with the native menu, and type @ to reuse recent links instantly—while copying and sending always keep original URLs without attaching page text. Supports Feishu/Lark, WeChat, Bilibili, GitHub, YouTube, arXiv, ModelScope, and 20+ sites."
+    "title": "Inline Link Preview",
+    "description": "Turn messy URLs into clean inline 'icon + title' chips across the composer, sent messages, and send queue—type @ to reuse recent links in 0ms and right-click for the native menu, while copying and sending always keep raw URLs without injecting page text. Supports Feishu/Lark, WeChat, Bilibili, GitHub, arXiv, YouTube, ModelScope, and any public web page."
   }
 }

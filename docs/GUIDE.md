@@ -1,6 +1,6 @@
 # 行内链接预览：详细使用指南
 
-> 当前正式版本为 `0.7.3`（支持 NDJSON 流式批量预览与编辑帧合批、已发送消息与队列原生芯片与右键菜单、`@` 近期链接 `0ms` 复用、ModelScope / OpenReview / `b23.tv` / 可选 `gh` CLI 私有 GitHub、`250ms` Happy Eyeballs 双栈竞速、可选本机回环代理与设置页诊断测试台）。
+> 当前正式版本为 `0.7.4`（支持 NDJSON 流式批量预览与编辑帧合批、已发送消息与队列原生芯片与右键菜单、`@` 近期链接 `0ms` 复用、ModelScope / OpenReview / `b23.tv` / 可选 `gh` CLI 私有 GitHub、`250ms` Happy Eyeballs 双栈竞速、可选本机回环代理与设置页诊断测试台）。
 
 在 **DeepSeek Harness** 聊天输入框中粘贴单条或多条链接（支持多行列表或含文字段落中的链接），或输入 `@` 复用近期预览链接后，插件会在本机快速获取标题，并在输入框、已发送消息气泡与发送队列中原位显示为「平台图标 + 干净标题」；复制或发送时保留原网址，而不是标题或网页正文。飞书/微信临时登录参数及常见分享追踪参数会被安全移除（保留普通参数与段落锚点）。
 
@@ -61,7 +61,7 @@
 
 ## 安装与使用
 
-包名 `dsh-inline-link-preview`，声明兼容范围为 **DSH `>=0.2.2-rc.5 <0.2.4-0`**，开发和打包使用 Node.js 22/24。当前正式版本为 `0.7.3`。若正使用本地旧包 `@local/dsh-feishu-link-preview`，请先备份未发的草稿，再停用旧包，**不要同时启用两个版本**。
+包名 `dsh-inline-link-preview`，声明兼容范围为 **DSH `>=0.2.2-rc.5 <0.2.4-0`**，开发和打包使用 Node.js 22/24。当前正式版本为 `0.7.4`。若正使用本地旧包 `@local/dsh-feishu-link-preview`，请先备份未发的草稿，再停用旧包，**不要同时启用两个版本**。
 
 - **从 npm 安装正式版本**（以桌面版 profile 为例）：
 
@@ -72,7 +72,7 @@
 - **从离线压缩包试装**：可先在独立 DSH profile 试装。在压缩包所在目录运行：
 
   ```sh
-  dsh plugin --profile link-preview-test add "$PWD/dsh-inline-link-preview-0.7.3.tgz"
+  dsh plugin --profile link-preview-test add "$PWD/dsh-inline-link-preview-0.7.4.tgz"
   ```
 
 打开对应 profile，确认插件「行内链接预览」已启用，刷新窗口（macOS：`⌘R`）。试试 `https://example.com/` 或任意支持的公开网页，等标题出现前先不要移动光标；也可以打开插件设置页查看 `lark-cli` / `gh` CLI / 本机代理诊断状态，并用测试台验证单条链接解析结果。
