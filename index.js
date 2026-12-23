@@ -101,15 +101,21 @@ function sendEmpty(res, statusCode) {
   res.end()
 }
 
-function admitOwner(ctx, req, res) {
+function admitOwner(ctx, req, res, authenticatedPeer) {
   try {
-    const admission = ctx.connection.admit(req)
-    if ('rejection' in admission) {
-      sendEmpty(res, admission.rejection)
-      return false
+    let peer = authenticatedPeer
+    if (!peer) {
+      // DSH 0.3 WebServer already authenticates and supplies peer. Keep the
+      // old direct-admission fallback for hosts that invoke handlers without it.
+      const admission = ctx.connection.admit(req)
+      if ('rejection' in admission) {
+        sendEmpty(res, admission.rejection)
+        return false
+      }
+      peer = admission.peer
     }
     const site = req.headers?.['sec-fetch-site']
-    if (admission.peer.principal.kind !== 'owner' || (site !== undefined && site !== 'same-origin')) {
+    if (peer?.principal?.kind !== 'owner' || (site !== undefined && site !== 'same-origin')) {
       sendEmpty(res, 403)
       return false
     }
@@ -661,8 +667,8 @@ export function createMetadataLookup({
 }
 
 export function createHandler(ctx, metadataFor = createMetadataLookup(), { getPolicyOptions = () => ({}) } = {}) {
-  return async (req, res) => {
-    if (!admitOwner(ctx, req, res)) return
+  return async (req, res, peer) => {
+    if (!admitOwner(ctx, req, res, peer)) return
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.setHeader('allow', 'GET, HEAD')
@@ -753,8 +759,8 @@ function waitAbortableDelay(ms, signal) {
 }
 
 export function createBatchHandler(ctx, metadataFor = createMetadataLookup(), { getPolicyOptions = () => ({}) } = {}) {
-  return async (req, res) => {
-    if (!admitOwner(ctx, req, res)) return
+  return async (req, res, peer) => {
+    if (!admitOwner(ctx, req, res, peer)) return
 
     if (req.method !== 'POST') {
       res.setHeader('allow', 'POST')
@@ -915,8 +921,8 @@ export function createDiagnosticsHandler(ctx, {
   probeLarkCli,
   probeGhCli,
 } = {}) {
-  return async (req, res) => {
-    if (!admitOwner(ctx, req, res)) return
+  return async (req, res, peer) => {
+    if (!admitOwner(ctx, req, res, peer)) return
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.setHeader('allow', 'GET, HEAD')
       sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
@@ -973,8 +979,8 @@ export function createDiagnosticsHandler(ctx, {
 }
 
 export function createCacheClearHandler(ctx, metadataFor) {
-  return async (req, res) => {
-    if (!admitOwner(ctx, req, res)) return
+  return async (req, res, peer) => {
+    if (!admitOwner(ctx, req, res, peer)) return
     if (req.method !== 'POST') {
       res.setHeader('allow', 'POST')
       sendJson(res, 405, { ok: false, error: 'method-not-allowed' })

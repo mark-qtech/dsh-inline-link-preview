@@ -41,6 +41,26 @@ test('the real route checks ownership before all reads; HEAD does not start netw
   assert.equal(hits, 0)
 })
 
+test('WebServer-authenticated peer is reused without a second connection.admit', async () => {
+  let admits = 0
+  const ctx = { connection: { admit: () => { admits++; return { rejection: 401 } } } }
+  const metadata = async () => ({ ok: true, kind: 'web', title: 'Example Domain' })
+  const handler = createHandler(ctx, metadata)
+  const invokeWithPeer = async peer => {
+    const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, end(s) { this.body = s && JSON.parse(s) } }
+    const req = { url: '/feishu-link-preview?url=' + encodeURIComponent(web), method: 'GET', headers: { 'x-dsh-inline-preview': '1' } }
+    await handler(req, res, peer)
+    return res
+  }
+
+  const allowed = await invokeWithPeer({ principal: { kind: 'owner' } })
+  assert.equal(allowed.statusCode, 200)
+  assert.equal(allowed.body.title, 'Example Domain')
+  const denied = await invokeWithPeer({ principal: { kind: 'visitor' } })
+  assert.equal(denied.statusCode, 403)
+  assert.equal(admits, 0)
+})
+
 test('route -> policy -> reader -> extracted title: distinct Feishu, GitHub, WeChat and web paths', async () => {
   const publicReads = [], documentReads = []
   const pages = new Map([
@@ -1289,10 +1309,10 @@ test('feishuInspectCommand, createHandler, and createMetadataLookup whitelist --
   assert.equal(seen.length, 3)
 })
 
-test('package.json declares 0.7.4, engines.dsh <0.2.4-0, and includes runtime files, bilingual README, and showcase screenshots', () => {
+test('package.json declares 0.7.4, engines.dsh <0.4.0-0, and includes runtime files, bilingual README, and showcase screenshots', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.version, '0.7.4')
-  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.4-0')
+  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.4.0-0')
   assert.equal(pkg.files.includes('build-client.js'), false)
   assert.equal(pkg.files.includes('test/*.test.js'), false)
   for (const required of ['client.js', 'user-text.js', 'recent-links.js', 'cli-process.js', 'net/*.js', 'adapters/*.js', 'assets/*.png', 'screenshots.json', 'README.en.md']) {
