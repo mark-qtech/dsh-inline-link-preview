@@ -10,7 +10,7 @@
 
 [简体中文](./README.md) | English
 
-Version: **`0.7.4`** · Compatible with DeepSeek Harness **`>=0.2.2-rc.5 <0.2.4-0`** (for **DeepSeek Harness** Desktop & Web only, not the chat website browser extension)
+Version: **`0.7.4`** · Compatible with DeepSeek Harness **`>=0.2.2-rc.5 <0.4.0-0`** (for **DeepSeek Harness** Desktop & Web only, not the chat website browser extension)
 
 </div>
 

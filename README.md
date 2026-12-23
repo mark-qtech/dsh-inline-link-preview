@@ -10,7 +10,7 @@
 
 简体中文 | [English](./README.en.md)
 
-当前版本：**`0.7.4`** · 兼容 DeepSeek Harness **`>=0.2.2-rc.5 <0.2.4-0`**（仅用于 **DeepSeek Harness** 桌面端 / Web 端，非官网网页扩展）
+当前版本：**`0.7.4`** · 兼容 DeepSeek Harness **`>=0.2.2-rc.5 <0.4.0-0`**（仅用于 **DeepSeek Harness** 桌面端 / Web 端，非官网网页扩展）
 
 </div>
 
